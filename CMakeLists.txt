@@ -74,9 +74,12 @@ target_include_directories(db_parser PUBLIC "${PROJECT_SOURCE_DIR}/include")
 target_link_libraries(db_parser PUBLIC db_common db_sql_grammar)
 idbs_configure_target(db_parser)
 
-add_library(db_execution STATIC src/execution/execution.cpp)
+add_library(db_execution STATIC
+    src/execution/execution.cpp
+    src/execution/query.cpp
+)
 target_include_directories(db_execution PUBLIC "${PROJECT_SOURCE_DIR}/include")
-target_link_libraries(db_execution PUBLIC db_parser db_catalog)
+target_link_libraries(db_execution PUBLIC db_parser db_catalog db_planner)
 idbs_configure_target(db_execution)
 
 add_executable(mydb src/main.cpp)

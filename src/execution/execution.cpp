@@ -2883,210 +2883,6 @@ void select_database(database_manager& catalog,std::string_view name)
     throw db_error(error_code::object_not_found,"database does not exist");
 }
 
-bound_select copy_query(const bound_select& query);
-
-bound_subquery copy_subquery(const bound_subquery& query)
-{
-    if(!query.query)
-        throw db_error(error_code::internal_error,"missing bound subquery");
-    return {std::make_unique<bound_select>(copy_query(*query.query))};
-}
-
-bound_operand copy_operand(const bound_operand& operand)
-{
-    if(const bound_column * column = std::get_if<bound_column>(&operand))
-        return *column;
-    if(const value * literal_value = std::get_if<value>(&operand))
-        return *literal_value;
-    return copy_subquery(std::get<bound_subquery>(operand));
-}
-
-bound_filter copy_filter(const bound_filter& predicates)
-{
-    bound_filter result;
-    result.reserve(predicates.size());
-    for(const bound_predicate& predicate : predicates)
-    {
-        if(const bound_comparison * comparison = std::get_if<bound_comparison>(&predicate))
-            result.emplace_back(bound_comparison{comparison->left,comparison->operation,copy_operand(comparison->right)});
-        else if(const bound_null_check * check = std::get_if<bound_null_check>(&predicate))
-            result.emplace_back(*check);
-        else if(const bound_in * in = std::get_if<bound_in>(&predicate))
-        {
-            if(const std::vector<value> * values = std::get_if<std::vector<value>>(&in->right))
-                result.emplace_back(bound_in{in->column,*values});
-            else
-                result.emplace_back(bound_in{in->column,copy_subquery(std::get<bound_subquery>(in->right))});
-        }
-        else
-            result.emplace_back(std::get<bound_like>(predicate));
-    }
-    return result;
-}
-
-bound_select copy_query(const bound_select& query)
-{
-    bound_select result;
-    result.tables = query.tables;
-    result.where = copy_filter(query.where);
-    result.projection = query.projection;
-    result.columns = query.columns;
-    result.group_by = query.group_by;
-    result.order_by = query.order_by;
-    result.limit = query.limit;
-    return result;
-}
-
-void validate_query_plan(const bound_select& query);
-
-void validate_filter_plan(const bound_filter& predicates)
-{
-    for(const bound_predicate& predicate : predicates)
-    {
-        const bound_subquery * query = nullptr;
-        if(const bound_comparison * comparison = std::get_if<bound_comparison>(&predicate))
-            query = std::get_if<bound_subquery>(&comparison->right);
-        else if(const bound_in * in = std::get_if<bound_in>(&predicate))
-            query = std::get_if<bound_subquery>(&in->right);
-        if(query)
-        {
-            if(!query->query)
-                throw db_error(error_code::internal_error,"missing bound subquery");
-            validate_query_plan(*query->query);
-        }
-    }
-}
-
-void validate_query_plan(const bound_select& query)
-{
-    if(query.tables.size() != 1 || query.group_by || query.order_by)
-        throw db_error(error_code::feature_unsupported,"join, grouping and sorting executors are not implemented");
-    for(const bound_selector& selector : query.projection)
-    {
-        const bound_column * column = std::get_if<bound_column>(&selector);
-        if(!column || column->source_index != 0 || column->scope_depth != 0)
-            throw db_error(error_code::feature_unsupported,"aggregate or outer-column projection is not implemented");
-    }
-    validate_filter_plan(query.where);
-}
-
-class limit_executor final : public executor
-{
-private:
-    std::unique_ptr<executor> child_;
-    bound_limit limit_;
-    void do_open() override { child_->open(); }
-    void do_close() noexcept override { child_->close(); }
-    std::optional<row> do_next() override
-    {
-        if(limit_.count == 0)
-            return std::nullopt;
-        while(limit_.offset != 0)
-        {
-            if(!child_->next())
-                return std::nullopt;
-            --limit_.offset;
-        }
-        std::optional<row> result = child_->next();
-        if(result)
-            --limit_.count;
-        return result;
-    }
-public:
-    limit_executor(std::unique_ptr<executor> child,bound_limit limit)
-        : child_(std::move(child)),limit_(limit) {}
-    ~limit_executor() noexcept override { close(); }
-    const result_schema& schema() const noexcept override { return child_->schema(); }
-};
-
-std::unique_ptr<executor> make_query_executor(const bound_select& query,database_manager& catalog,
-    const std::vector<const row *>& outer_rows);
-
-filter_context query_filter_context(database_manager& catalog,const std::vector<const row *>& outer_rows)
-{
-    filter_context context;
-    context.resolve_column = [outer_rows](const bound_column& column,const row& input) -> value
-    {
-        if(column.source_index != 0 || column.scope_depth > outer_rows.size())
-            throw db_error(error_code::internal_error,"invalid query column scope");
-        const row& source = column.scope_depth == 0 ? input : *outer_rows[column.scope_depth - 1];
-        if(column.ordinal >= source.size())
-            throw db_error(error_code::internal_error,"invalid query column ordinal");
-        return source[column.ordinal];
-    };
-    context.make_subquery = [&catalog,outer_rows](const bound_select& query,const row& input) -> std::unique_ptr<executor>
-    {
-        std::vector<const row *> scopes = outer_rows;
-        scopes.insert(scopes.begin(),&input);
-        return make_query_executor(query,catalog,scopes);
-    };
-    return context;
-}
-
-// Fixed Scan -> Filter -> Projection -> Limit planning. Keep assembly separate
-// from statement dispatch so later plan/optimizer objects can replace it.
-std::unique_ptr<executor> make_query_executor(const bound_select& query,database_manager& catalog,
-    const std::vector<const row *>& outer_rows)
-{
-    validate_query_plan(query);
-    std::unique_ptr<executor> pipeline = std::make_unique<seq_scan_executor>(catalog,query.tables[0]);
-    pipeline = std::make_unique<filter_executor>(std::move(pipeline),copy_filter(query.where),
-        query_filter_context(catalog,outer_rows));
-    std::vector<std::size_t> ordinals;
-    for(const bound_selector& selector : query.projection)
-        ordinals.push_back(std::get<bound_column>(selector).ordinal);
-    pipeline = std::make_unique<projection_executor>(std::move(pipeline),std::move(ordinals),query.columns);
-    if(query.limit)
-        pipeline = std::make_unique<limit_executor>(std::move(pipeline),*query.limit);
-    return pipeline;
-}
-
-// DML retains the RID that produced the last input row. Filtering may consume
-// several rows per next(), but a returned row always belongs to current_id().
-class target_scan_executor final : public executor
-{
-private:
-    table_lease& table_;
-    result_schema columns_;
-    std::optional<record_scan> scan_;
-    rid current_;
-    void do_open() override { scan_.emplace(table_.records().scan()); }
-    void do_close() noexcept override { scan_.reset(); }
-    std::optional<row> do_next() override
-    {
-        std::optional<scan_item> item = scan_->next();
-        if(!item)
-            return std::nullopt;
-        current_ = item->id;
-        return table_.codec().decode(item->bytes);
-    }
-public:
-    explicit target_scan_executor(table_lease& table):table_(table)
-    {
-        for(const column_schema& column : table.schema().columns)
-            columns_.push_back({column.name,column.type,column_nullable(table.schema(),column)});
-    }
-    ~target_scan_executor() noexcept override { close(); }
-    const result_schema& schema() const noexcept override { return columns_; }
-    rid current_id() const noexcept { return current_; }
-};
-
-rid_spool collect_targets(table_lease& table,const bound_filter& predicates,
-    database_manager& catalog,spool_options options)
-{
-    validate_filter_plan(predicates);
-    std::unique_ptr<target_scan_executor> source = std::make_unique<target_scan_executor>(table);
-    target_scan_executor * scan = source.get();
-    filter_executor filter(std::move(source),copy_filter(predicates),query_filter_context(catalog,{}));
-    rid_spool targets(options);
-    filter.open();
-    while(filter.next())
-        targets.append(scan->current_id());
-    filter.close();
-    targets.seal_sorted_unique();
-    return targets;
-}
-
 class execution_dispatch
 {
 private:
@@ -3176,16 +2972,20 @@ public:
         return result;
     }
     statement_result operator()(const bound_noop&) { return command_result{}; }
-    statement_result operator()(const bound_select& statement)
+    statement_result operator()(bound_select&& statement)
     {
-        std::unique_ptr<executor> pipeline = make_query_executor(statement,catalog_,{});
+        result_schema expected_columns = statement.columns;
+        query_plan logical = planner{}.build(std::move(statement),options_.planning);
+        physical_plan physical = optimizer{}.optimize(std::move(logical),options_.optimization,options_.planning);
+        std::unique_ptr<executor> pipeline = make_graph_executor(
+            physical,catalog_,options_.result_buffer.memory_limit_bytes,options_.data_root / ".idbs_tmp");
         result_spool rows(pipeline->schema(),options_.result_buffer);
         pipeline->open();
         while(std::optional<row> input = pipeline->next())
             rows.append(*input);
         pipeline->close();
         rows.seal();
-        return query_result{statement.columns,std::move(rows)};
+        return query_result{std::move(expected_columns),std::move(rows)};
     }
     statement_result operator()(const bound_insert& statement)
     {
@@ -3195,10 +2995,11 @@ public:
             (void)mutations.insert(table,values,context_);
         return affected_rows_result{context_.completed_rows};
     }
-    statement_result operator()(const bound_update& statement)
+    statement_result operator()(bound_update&& statement)
     {
         table_lease table = catalog_.open_table(statement.table.schema.id);
-        rid_spool targets = collect_targets(table,statement.where,catalog_,options_.rid_buffer);
+        rid_spool targets = collect_targets_with_plan(
+            table,statement.table,std::move(statement.where),catalog_,options_);
         mutation_service mutations(&catalog_);
         while(std::optional<rid> id = targets.next())
         {
@@ -3211,10 +3012,11 @@ public:
         targets.finalize();
         return affected_rows_result{context_.completed_rows};
     }
-    statement_result operator()(const bound_delete& statement)
+    statement_result operator()(bound_delete&& statement)
     {
         table_lease table = catalog_.open_table(statement.table.schema.id);
-        rid_spool targets = collect_targets(table,statement.where,catalog_,options_.rid_buffer);
+        rid_spool targets = collect_targets_with_plan(
+            table,statement.table,std::move(statement.where),catalog_,options_);
         mutation_service mutations(&catalog_);
         while(std::optional<rid> id = targets.next())
             (void)mutations.erase(table,*id,context_);
@@ -3409,7 +3211,7 @@ statement_outcome engine::execute_sql(std::string_view sql)
         {
             node_ptr<statement> ast = parser{}.parse_one(sql);
             bound_statement bound = binder{}.bind(*ast,runtime_->catalog);
-            return std::visit(execution_dispatch(runtime_->catalog,options_,context),bound);
+            return std::visit(execution_dispatch(runtime_->catalog,options_,context),std::move(bound));
         }
         catch(const db_error& error)
         {

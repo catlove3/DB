@@ -1429,6 +1429,547 @@ public:
     const result_schema& schema() const noexcept override { return columns_; }
 };
 
+class graph_sort_executor final : public executor
+{
+private:
+    struct sort_item
+    {
+        value key;
+        row data;
+        std::uint64_t seq = 0;
+    };
+
+    struct run_reader
+    {
+        std::filesystem::path path;
+        std::ifstream stream;
+        std::optional<sort_item> head;
+
+        bool advance(std::size_t col_count)
+        {
+            sort_item item;
+            if (!deserialize_value(stream, item.key, path, true))
+            {
+                head.reset();
+                return false;
+            }
+            read_exact(stream, &item.seq, sizeof(item.seq), path, false);
+            item.data.resize(col_count);
+            for (std::size_t c = 0; c < col_count; ++c)
+                deserialize_value(stream, item.data[c], path, false);
+            head = std::move(item);
+            return true;
+        }
+    };
+
+    exec_env_ptr env_;
+    std::unique_ptr<executor> child_;
+    const sort_node& node_;
+    result_schema columns_;
+    graph_evaluator eval_;
+
+    std::vector<sort_item> mem_items_;
+    std::size_t mem_pos_ = 0;
+    std::vector<std::unique_ptr<run_reader>> runs_;
+    bool spilled_ = false;
+
+    void cleanup_runs() noexcept
+    {
+        for (auto& r : runs_)
+        {
+            if (r)
+            {
+                r->stream.close();
+                std::error_code ec;
+                std::filesystem::remove(r->path, ec);
+            }
+        }
+        runs_.clear();
+        spilled_ = false;
+    }
+
+    void flush_run()
+    {
+        std::sort(mem_items_.begin(), mem_items_.end(), [&](const sort_item& a, const sort_item& b)
+        {
+            if (sort_key_less(a.key, b.key, node_.direction))
+                return true;
+            if (sort_key_less(b.key, a.key, node_.direction))
+                return false;
+            return a.seq < b.seq;
+        });
+
+        std::filesystem::path run_path = make_temp_run_path(env_->temp_directory);
+        {
+            std::ofstream out(run_path, std::ios::binary | std::ios::trunc);
+            if (!out)
+            {
+                error_context ctx;
+                ctx.operation = "sort.spill.open";
+                ctx.path = run_path.string();
+                throw db_error(error_code::io_error, "failed creating sort spill file", std::move(ctx));
+            }
+            for (const sort_item& item : mem_items_)
+            {
+                serialize_value(out, item.key, run_path);
+                write_exact(out, &item.seq, sizeof(item.seq), run_path);
+                for (const value& v : item.data)
+                    serialize_value(out, v, run_path);
+            }
+            out.flush();
+            if (!out)
+            {
+                error_context ctx;
+                ctx.operation = "sort.spill.flush";
+                ctx.path = run_path.string();
+                throw db_error(error_code::io_error, "failed flushing sort spill file", std::move(ctx));
+            }
+        }
+
+        auto reader = std::make_unique<run_reader>();
+        reader->path = std::move(run_path);
+        runs_.push_back(std::move(reader));
+        mem_items_.clear();
+        spilled_ = true;
+    }
+
+    void do_open() override
+    {
+        cleanup_runs();
+        mem_items_.clear();
+        mem_pos_ = 0;
+
+        child_->open();
+        std::unordered_map<std::size_t, const row*> bindings;
+        std::size_t used_bytes = 0;
+        const std::size_t budget = std::max<std::size_t>(env_->memory_limit_bytes, 64 * 1024);
+        std::uint64_t seq = 0;
+
+        while (std::optional<row> r = child_->next())
+        {
+            bindings[node_.input.value] = &*r;
+            value key = eval_.eval_scalar(node_.key, bindings);
+            bindings.clear();
+
+            used_bytes += estimate_row_bytes(*r) + estimate_value_bytes(key) + sizeof(sort_item);
+            mem_items_.push_back({std::move(key), std::move(*r), seq++});
+            if (used_bytes >= budget)
+            {
+                flush_run();
+                used_bytes = 0;
+            }
+        }
+        child_->close();
+
+        if (!spilled_)
+        {
+            std::sort(mem_items_.begin(), mem_items_.end(), [&](const sort_item& a, const sort_item& b)
+            {
+                if (sort_key_less(a.key, b.key, node_.direction))
+                    return true;
+                if (sort_key_less(b.key, a.key, node_.direction))
+                    return false;
+                return a.seq < b.seq;
+            });
+            return;
+        }
+
+        if (!mem_items_.empty())
+            flush_run();
+
+        for (auto& reader : runs_)
+        {
+            reader->stream.open(reader->path, std::ios::binary);
+            if (!reader->stream)
+            {
+                error_context ctx;
+                ctx.operation = "sort.spill.open_read";
+                ctx.path = reader->path.string();
+                throw db_error(error_code::io_error, "failed opening sort spill file", std::move(ctx));
+            }
+            reader->advance(columns_.size());
+        }
+    }
+
+    std::optional<row> do_next() override
+    {
+        if (!spilled_)
+        {
+            if (mem_pos_ >= mem_items_.size())
+                return std::nullopt;
+            return std::move(mem_items_[mem_pos_++].data);
+        }
+
+        std::size_t best_idx = runs_.size();
+        for (std::size_t i = 0; i < runs_.size(); ++i)
+        {
+            if (!runs_[i]->head.has_value())
+                continue;
+            if (best_idx == runs_.size())
+            {
+                best_idx = i;
+            }
+            else
+            {
+                const sort_item& cand = *runs_[i]->head;
+                const sort_item& best = *runs_[best_idx]->head;
+                if (sort_key_less(cand.key, best.key, node_.direction) ||
+                    (!sort_key_less(best.key, cand.key, node_.direction) && cand.seq < best.seq))
+                {
+                    best_idx = i;
+                }
+            }
+        }
+        if (best_idx == runs_.size())
+            return std::nullopt;
+
+        row out = std::move(runs_[best_idx]->head->data);
+        runs_[best_idx]->advance(columns_.size());
+        return out;
+    }
+
+    void do_close() noexcept override
+    {
+        eval_.clear_caches();
+        mem_items_.clear();
+        mem_pos_ = 0;
+        cleanup_runs();
+        if (child_)
+            child_->close();
+    }
+
+public:
+    graph_sort_executor(exec_env_ptr env, query_id qid, std::unique_ptr<executor> child,
+                        const sort_node& node, std::vector<value> parameters)
+        : env_(std::move(env)),
+          child_(std::move(child)),
+          node_(node),
+          columns_(node.output->get<rows_output>().columns),
+          eval_(env_, qid, std::move(parameters))
+    {
+    }
+
+    ~graph_sort_executor() noexcept override { close(); }
+    const result_schema& schema() const noexcept override { return columns_; }
+};
+
+class graph_limit_executor final : public executor
+{
+private:
+    std::unique_ptr<executor> child_;
+    bound_limit bounds_;
+    std::uint64_t skipped_ = 0;
+    std::uint64_t emitted_ = 0;
+
+    void do_open() override
+    {
+        skipped_ = 0;
+        emitted_ = 0;
+        child_->open();
+    }
+
+    std::optional<row> do_next() override
+    {
+        if (emitted_ >= bounds_.count)
+            return std::nullopt;
+        while (skipped_ < bounds_.offset)
+        {
+            if (!child_->next())
+                return std::nullopt;
+            ++skipped_;
+        }
+        std::optional<row> r = child_->next();
+        if (r)
+            ++emitted_;
+        return r;
+    }
+
+    void do_close() noexcept override
+    {
+        if (child_)
+            child_->close();
+    }
+
+public:
+    graph_limit_executor(std::unique_ptr<executor> child, bound_limit bounds)
+        : child_(std::move(child)), bounds_(bounds)
+    {
+    }
+
+    ~graph_limit_executor() noexcept override { close(); }
+    const result_schema& schema() const noexcept override { return child_->schema(); }
+};
+
+// ---------- Recursive graph-to-executor factory ----------
+
+const scan_choice& find_scan_choice(const query_implementation& impl, node_id id)
+{
+    for (const auto& s : impl.scans)
+        if (s.node.value == id.value)
+            return s;
+    throw db_error(error_code::internal_error, "missing physical scan choice");
+}
+
+const join_choice& find_join_choice(const query_implementation& impl, node_id id)
+{
+    for (const auto& j : impl.joins)
+        if (j.node.value == id.value)
+            return j;
+    throw db_error(error_code::internal_error, "missing physical join choice");
+}
+
+std::unique_ptr<executor> build_relation_executor(
+    const exec_env_ptr& env,
+    query_id qid,
+    node_id id,
+    const std::vector<value>& parameters)
+{
+    const query_graph& graph = env->plan.graph.queries[qid.value];
+    const query_implementation& impl = env->plan.queries[qid.value];
+    const graph_node& node = graph.at(id);
+    const result_schema& schema = node.output->get<rows_output>().columns;
+
+    switch (node.kind())
+    {
+        case node_kind::scan:
+        {
+            const auto& scan = node.get<scan_node>();
+            const scan_choice& choice = find_scan_choice(impl, id);
+            if (const auto* idx = std::get_if<index_access>(&choice.access))
+                return std::make_unique<graph_index_scan_executor>(env, qid, scan, *idx, parameters);
+            return std::make_unique<seq_scan_executor>(env->catalog, scan.table);
+        }
+        case node_kind::filter:
+        {
+            const auto& flt = node.get<filter_node>();
+            auto child = build_relation_executor(env, qid, flt.input, parameters);
+            return std::make_unique<graph_filter_executor>(
+                env, qid, std::move(child), flt.input, flt.condition, schema, parameters);
+        }
+        case node_kind::project:
+        {
+            const auto& proj = node.get<project_node>();
+            auto child = build_relation_executor(env, qid, proj.input, parameters);
+            return std::make_unique<graph_project_executor>(
+                env, qid, std::move(child), proj.input, proj.columns, schema, parameters);
+        }
+        case node_kind::join:
+        {
+            const auto& join = node.get<join_node>();
+            const join_choice& choice = find_join_choice(impl, id);
+            auto left = build_relation_executor(env, qid, join.left, parameters);
+
+            if (choice.algorithm == join_algorithm::index_nested_loop)
+            {
+                if (!choice.inner_access.has_value())
+                    throw db_error(error_code::internal_error, "index nested-loop join missing inner_access");
+                node_id inner_scan_id = join.right;
+                std::optional<node_id> inner_filter_cond_id;
+                if (const auto* inner_flt = graph.at(inner_scan_id).get_if<filter_node>())
+                {
+                    inner_filter_cond_id = inner_flt->condition;
+                    inner_scan_id = inner_flt->input;
+                }
+                const auto& inner_scan = graph.at(inner_scan_id).get<scan_node>();
+                return std::make_unique<graph_inlj_executor>(
+                    env, qid, std::move(left), join.left,
+                    inner_scan_id, inner_filter_cond_id,
+                    inner_scan, *choice.inner_access, schema, parameters);
+            }
+
+            node_id right_id = join.right;
+            auto make_right = [env, qid, right_id, parameters]() -> std::unique_ptr<executor>
+            {
+                return build_relation_executor(env, qid, right_id, parameters);
+            };
+            if (choice.algorithm == join_algorithm::block_nested_loop)
+            {
+                const std::size_t budget = std::min<std::size_t>(env->memory_limit_bytes / 2, 2 * 1024 * 1024);
+                return std::make_unique<graph_bnlj_executor>(
+                    std::move(left), std::move(make_right), schema, budget);
+            }
+            return std::make_unique<graph_nlj_executor>(
+                std::move(left), std::move(make_right), schema);
+        }
+        case node_kind::aggregate:
+        {
+            const auto& agg = node.get<aggregate_node>();
+            auto child = build_relation_executor(env, qid, agg.input, parameters);
+            return std::make_unique<graph_aggregate_executor>(env, qid, std::move(child), agg, parameters);
+        }
+        case node_kind::sort:
+        {
+            const auto& sort = node.get<sort_node>();
+            auto child = build_relation_executor(env, qid, sort.input, parameters);
+            return std::make_unique<graph_sort_executor>(env, qid, std::move(child), sort, parameters);
+        }
+        case node_kind::limit:
+        {
+            const auto& lim = node.get<limit_node>();
+            auto child = build_relation_executor(env, qid, lim.input, parameters);
+            return std::make_unique<graph_limit_executor>(std::move(child), lim.bounds);
+        }
+        default:
+            throw db_error(error_code::internal_error, "node is not a relation operator");
+    }
+}
+
+std::unique_ptr<executor> build_query_executor(
+    const exec_env_ptr& env,
+    query_id qid,
+    std::vector<value> parameters)
+{
+    const query_graph& graph = env->plan.graph.queries[qid.value];
+    if (parameters.size() != graph.parameters.size())
+        throw db_error(error_code::internal_error, "subquery parameter count mismatch");
+    return build_relation_executor(env, qid, graph.result, parameters);
+}
+
 } // namespace
+
+std::optional<index_range> evaluate_index_access_range(
+    const query_graph& graph,
+    const index_access& access,
+    const std::vector<value>& parameters,
+    const std::unordered_map<std::size_t, const row*>& row_bindings)
+{
+    auto eval_simple = [&](node_id id) -> value
+    {
+        const graph_node& node = graph.at(id);
+        switch (node.kind())
+        {
+            case node_kind::literal:
+                return node.get<literal_node>().item;
+            case node_kind::parameter:
+            {
+                const auto& p = node.get<parameter_node>();
+                if (p.ordinal >= parameters.size())
+                    throw db_error(error_code::internal_error, "parameter ordinal out of range");
+                return parameters[p.ordinal];
+            }
+            case node_kind::column:
+            {
+                const auto& c = node.get<column_node>();
+                auto it = row_bindings.find(c.input.value);
+                if (it == row_bindings.end() || !it->second || c.ordinal >= it->second->size())
+                    throw db_error(error_code::internal_error, "missing row binding in evaluate_index_access_range");
+                return (*it->second)[c.ordinal];
+            }
+            default:
+                throw db_error(error_code::internal_error, "unsupported operand in evaluate_index_access_range");
+        }
+    };
+    return evaluate_index_access_with_eval(access, eval_simple);
+}
+
+std::unique_ptr<executor> make_graph_executor(
+    const physical_plan& plan,
+    database_manager& catalog,
+    std::size_t operator_memory_bytes,
+    std::filesystem::path temp_directory)
+{
+    if (plan.graph.root.value >= plan.graph.queries.size() ||
+        plan.queries.size() != plan.graph.queries.size())
+        throw db_error(error_code::internal_error, "invalid physical plan for execution");
+    exec_env_ptr env = std::make_shared<exec_env>(
+        exec_env{plan, catalog, operator_memory_bytes, std::move(temp_directory)});
+    return build_query_executor(env, plan.graph.root, {});
+}
+
+rid_spool collect_targets_with_plan(
+    table_lease& table,
+    const bound_table& bound_tbl,
+    bound_filter where,
+    database_manager& catalog,
+    const engine_options& options)
+{
+    bound_select synthetic;
+    synthetic.tables.push_back(bound_tbl);
+    synthetic.where = std::move(where);
+    const column_schema& first_col = bound_tbl.schema.columns[0];
+    bool first_nullable = first_col.declared_nullable;
+    if (bound_tbl.schema.primary_key)
+    {
+        for (column_id cid : bound_tbl.schema.primary_key->columns)
+            if (cid == first_col.id)
+                first_nullable = false;
+    }
+    synthetic.projection.push_back(bound_column{bound_tbl.schema.id, 0, first_col.type, first_nullable, 0, 0});
+    synthetic.columns.push_back({first_col.name, first_col.type, first_nullable});
+
+    query_plan logical = planner{}.build(std::move(synthetic), options.planning);
+    physical_plan physical = optimizer{}.optimize(std::move(logical), options.optimization, options.planning);
+
+    const query_id root_qid = physical.graph.root;
+    const query_graph& graph = physical.graph.queries[root_qid.value];
+    const query_implementation& impl = physical.queries[root_qid.value];
+
+    node_id scan_id;
+    std::optional<node_id> filter_input_id;
+    std::optional<node_id> filter_cond_id;
+    for (std::size_t i = 0; i < graph.nodes.size(); ++i)
+    {
+        if (graph.nodes[i]->is<scan_node>())
+            scan_id = node_id{i};
+        else if (const auto* flt = graph.nodes[i]->get_if<filter_node>())
+        {
+            filter_input_id = flt->input;
+            filter_cond_id = flt->condition;
+        }
+    }
+
+    const scan_choice& choice = find_scan_choice(impl, scan_id);
+    exec_env_ptr env = std::make_shared<exec_env>(
+        exec_env{physical, catalog, options.result_buffer.memory_limit_bytes, {}});
+    graph_evaluator eval(env, root_qid, {});
+    std::unordered_map<std::size_t, const row*> bindings;
+
+    rid_spool targets(options.rid_buffer);
+    if (const auto* idx_access = std::get_if<index_access>(&choice.access))
+    {
+        const std::unordered_map<std::size_t, const row*> no_bindings;
+        std::optional<index_range> range = evaluate_index_access_with_eval(
+            *idx_access, [&](node_id op_id) { return eval.eval_scalar(op_id, no_bindings); });
+        if (range)
+        {
+            index_cursor cursor = table.index(idx_access->index.id).scan(*range);
+            while (std::optional<index_item> item = cursor.next())
+            {
+                if (filter_cond_id)
+                {
+                    row decoded = table.codec().decode(table.records().get(item->id));
+                    bindings[filter_input_id->value] = &decoded;
+                    const truth_value verdict = eval.eval_truth(*filter_cond_id, bindings);
+                    bindings.clear();
+                    if (verdict != truth_value::true_value)
+                        continue;
+                }
+                targets.append(item->id);
+            }
+            cursor.close();
+        }
+    }
+    else
+    {
+        record_scan scan = table.records().scan();
+        while (std::optional<scan_item> item = scan.next())
+        {
+            if (filter_cond_id)
+            {
+                row decoded = table.codec().decode(item->bytes);
+                bindings[filter_input_id->value] = &decoded;
+                const truth_value verdict = eval.eval_truth(*filter_cond_id, bindings);
+                bindings.clear();
+                if (verdict != truth_value::true_value)
+                    continue;
+            }
+            targets.append(item->id);
+        }
+    }
+
+    eval.clear_caches();
+    targets.seal_sorted_unique();
+    return targets;
+}
 
 } // namespace db
