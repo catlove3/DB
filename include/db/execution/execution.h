@@ -353,6 +353,8 @@ struct engine_options
         opts.enable_index_scan = true;
         opts.enable_index_join = true;
         opts.enable_join_reordering = true;
+        opts.enable_hash_join = true;
+        opts.enable_runtime_bloom_filter = true;
         return opts;
     }();
     planner_options planning;

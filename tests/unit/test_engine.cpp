@@ -1,4 +1,5 @@
 #include <db/execution/execution.h>
+#include <db/common/bloom_filter.h>
 #include <db/storage/file_manager.h>
 #include <cerrno>
 #include <cstdio>
@@ -555,6 +556,176 @@ void engine_constraints_date_import_and_spill()
     }
 }
 
+void engine_bloom_hash_join_and_bulk_import()
+{
+    // 1. Standalone Blocked Bloom Filter: zero false negatives & low false positive rate.
+    {
+        blocked_bloom_filter bf(20000, 256 * 1024, 12);
+        for(std::int32_t i = 0; i < 20000; ++i)
+            bf.insert_value(value{i});
+        for(std::int32_t i = 0; i < 20000; ++i)
+            CHECK(bf.might_contain_value(value{i}));
+        std::size_t fp = 0;
+        for(std::int32_t i = 20000; i < 40000; ++i)
+            if(bf.might_contain_value(value{i}))
+                ++fp;
+        CHECK(fp < 400); // < 2% FPR at 12 bits/key
+    }
+
+    // 2. Differential tests: Baseline NLJ vs Hash Join vs Hash Join + Runtime Blocked Bloom Filter
+    //    (including unindexed VARCHAR/INT/composite equi-joins, NULLs, duplicate multiplicity, and chunking).
+    auto run_join_suite = [&](bool enable_hash, bool enable_bloom, std::size_t mem_budget)
+    {
+        engine_fixture local;
+        local.options.result_buffer.memory_limit_bytes = mem_budget;
+        local.options.optimization.enable_predicate_pushdown = enable_hash;
+        local.options.optimization.enable_column_pruning = enable_hash;
+        local.options.optimization.enable_index_scan = false;
+        local.options.optimization.enable_index_join = false;
+        local.options.optimization.enable_join_reordering = enable_hash;
+        local.options.optimization.enable_hash_join = enable_hash;
+        local.options.optimization.enable_runtime_bloom_filter = enable_bloom;
+
+        engine db(local.options);
+        (void)execute(db, "CREATE DATABASE hjdb;");
+        (void)execute(db, "USE hjdb;");
+        (void)execute(db, "CREATE TABLE a (k INT, tag VARCHAR(64), v INT);");
+        (void)execute(db, "CREATE TABLE b (k INT, tag VARCHAR(64), w INT);");
+        CHECK(mutate(db,
+            "INSERT INTO a VALUES "
+            "(1,'alpha',10),(1,'alpha',11),(2,'beta',20),(NULL,'gamma',30),(3,'delta',40),(5,NULL,50);") == 6);
+        // Add extra wide rows so small mem_budget forces multi-chunk hash join + multiple bloom passes.
+        std::string extra_a = "INSERT INTO a VALUES ";
+        for(int i = 100; i < 220; ++i)
+        {
+            if(i > 100) extra_a += ",";
+            extra_a += "(" + std::to_string(i) + ",'pad_" + std::string(40, 'x') + "'," + std::to_string(i) + ")";
+        }
+        extra_a += ";";
+        CHECK(mutate(db, extra_a) == 120);
+        CHECK(mutate(db,
+            "INSERT INTO b VALUES "
+            "(1,'alpha',100),(1,'other',101),(2,'beta',200),(2,'beta',201),(NULL,'gamma',300),(4,'delta',400),(5,NULL,500),(150,'match',600);") == 8);
+
+        std::vector<std::vector<row>> out;
+        // Single INT key with duplicates & NULLs (plus match in second build chunk!).
+        out.push_back(query(db, "SELECT a.k, a.v, b.w FROM a, b WHERE a.k = b.k ORDER BY b.w;"));
+        // Unindexed VARCHAR equi-join.
+        out.push_back(query(db, "SELECT a.v, b.w FROM a, b WHERE a.tag = b.tag ORDER BY b.w;"));
+        // Composite 2-column (INT + VARCHAR) equi-join with extra filter.
+        out.push_back(query(db, "SELECT a.k, a.v, b.w FROM a, b WHERE a.k = b.k AND a.tag = b.tag AND b.w >= 100 ORDER BY b.w;"));
+        // Empty build side.
+        out.push_back(query(db, "SELECT a.k, b.w FROM a, b WHERE a.k = b.k AND a.v > 9999;"));
+        db.shutdown();
+        return out;
+    };
+
+    const auto nlj_res = run_join_suite(false, false, 8 * 1024 * 1024);
+    const auto hj_res = run_join_suite(true, false, 8 * 1024 * 1024);
+    const auto hj_bloom_res = run_join_suite(true, true, 8 * 1024 * 1024);
+    // 16KB memory budget -> 8KB build chunk (< 126 wide rows), forcing multi-chunk hash join + bloom pushdown.
+    const auto hj_chunked_res = run_join_suite(true, true, 16 * 1024);
+    CHECK(nlj_res == hj_res);
+    CHECK(nlj_res == hj_bloom_res);
+    CHECK(nlj_res == hj_chunked_res);
+    CHECK(nlj_res[0].size() == 8); // 2x2 for k=1 + 1x2 for k=2 + 1 for k=5 + 1 for k=150, NULLs excluded
+    CHECK(nlj_res[3].empty());
+
+    // 3. IN (subquery) overflow Blocked Bloom Filter (force tiny budget -> bloom fallback).
+    {
+        auto run_in_test = [&](std::size_t mem_budget)
+        {
+            engine_fixture local;
+            local.options.result_buffer.memory_limit_bytes = mem_budget;
+            engine db(local.options);
+            (void)execute(db, "CREATE DATABASE indb;");
+            (void)execute(db, "USE indb;");
+            (void)execute(db, "CREATE TABLE src (x INT);");
+            (void)execute(db, "CREATE TABLE sub_no_null (y INT);");
+            (void)execute(db, "CREATE TABLE sub_with_null (y INT);");
+            std::string ins_sub = "INSERT INTO sub_no_null VALUES ";
+            std::string ins_sub_n = "INSERT INTO sub_with_null VALUES (NULL)";
+            for(int i = 0; i < 3000; ++i)
+            {
+                if(i > 0) ins_sub += ",";
+                ins_sub += "(" + std::to_string(i * 2) + ")";
+                ins_sub_n += ",(" + std::to_string(i * 2) + ")";
+            }
+            ins_sub += ";";
+            ins_sub_n += ";";
+            CHECK(mutate(db, ins_sub) == 3000);
+            CHECK(mutate(db, ins_sub_n) == 3001);
+            CHECK(mutate(db, "INSERT INTO src VALUES (0),(1),(2),(3),(1000),(1001),(5998),(5999),(NULL);") == 9);
+
+            std::vector<std::vector<row>> out;
+            out.push_back(query(db, "SELECT x FROM src WHERE x IN (SELECT y FROM sub_no_null) ORDER BY x;"));
+            out.push_back(query(db, "SELECT x FROM src WHERE x IN (SELECT y FROM sub_with_null) ORDER BY x;"));
+            db.shutdown();
+            return out;
+        };
+
+        const auto full_res = run_in_test(8 * 1024 * 1024);
+        const auto bloom_res = run_in_test(64 * 1024); // budget/2 = 32KB < 3000 * 56B -> triggers Bloom overflow!
+        CHECK(bloom_res == full_res);
+        CHECK(bloom_res[0].size() == 4);
+        CHECK(bloom_res[1].size() == 4);
+    }
+
+    // 4. Bulk import edge cases: composite leading-monotonic PK, out-of-order fallback,
+    //    and incremental LOAD (>128 rows activating mutation_service Blocked Bloom Filter).
+    {
+        engine_fixture fixture;
+        engine db(fixture.options);
+        (void)execute(db, "CREATE DATABASE bulkdb;");
+        (void)execute(db, "USE bulkdb;");
+        (void)execute(db, "CREATE TABLE comp (a INT NOT NULL, b INT NOT NULL, v VARCHAR(16), PRIMARY KEY (a, b));");
+
+        std::filesystem::path csv1 = fixture.path / "comp1.csv";
+        {
+            std::ofstream out(csv1, std::ios::binary);
+            // Leading-monotonic composite PK (b wraps within same a, like TPC-H PARTSUPP).
+            out << "1,10,x\n1,2,y\n1,5,z\n2,9,p\n2,1,q\n";
+        }
+        CHECK(mutate(db, "LOAD DATA INFILE '" + csv1.string() + "' INTO TABLE comp FIELDS TERMINATED BY ',';") == 5);
+        CHECK(query(db, "SELECT COUNT(*) FROM comp;")[0][0] == value{std::int32_t{5}});
+
+        // Incremental load into non-empty table (>150 rows -> activates lazy Bloom Filter in mutation_service).
+        std::filesystem::path csv2 = fixture.path / "comp2.csv";
+        {
+            std::ofstream out(csv2, std::ios::binary);
+            for(int i = 10; i < 210; ++i)
+                out << i << ",1,row" << i << "\n";
+        }
+        CHECK(mutate(db, "LOAD DATA INFILE '" + csv2.string() + "' INTO TABLE comp FIELDS TERMINATED BY ',';") == 200);
+        CHECK(query(db, "SELECT COUNT(*) FROM comp;")[0][0] == value{std::int32_t{205}});
+
+        // Duplicate key during incremental bloom-enabled load must still fail accurately.
+        std::filesystem::path csv3 = fixture.path / "comp3.csv";
+        {
+            std::ofstream out(csv3, std::ios::binary);
+            out << "500,1,ok\n10,1,dup\n";
+        }
+        failure_info dup = expect_failure(
+            db, "LOAD DATA INFILE '" + csv3.string() + "' INTO TABLE comp FIELDS TERMINATED BY ',';",
+            error_code::duplicate_key);
+        CHECK(dup.effect == failure_effect::completed_prefix);
+        CHECK(dup.completed_rows == 1);
+        CHECK(dup.input_line == 2);
+
+        // Unsorted PK into empty table triggers bulk flush + incremental fallback cleanly.
+        (void)execute(db, "CREATE TABLE uns (id INT, PRIMARY KEY (id));");
+        std::filesystem::path csv4 = fixture.path / "uns.csv";
+        {
+            std::ofstream out(csv4, std::ios::binary);
+            out << "10\n20\n5\n15\n";
+        }
+        CHECK(mutate(db, "LOAD DATA INFILE '" + csv4.string() + "' INTO TABLE uns FIELDS TERMINATED BY ',';") == 4);
+        CHECK((query(db, "SELECT id FROM uns ORDER BY id;") ==
+            std::vector<row>{{std::int32_t{5}},{std::int32_t{10}},{std::int32_t{15}},{std::int32_t{20}}}));
+        db.shutdown();
+    }
+}
+
 int main()
 {
     try
@@ -565,6 +736,7 @@ int main()
         engine_lock_and_initialization();
         engine_invalid_catalog_and_lock();
         engine_constraints_date_import_and_spill();
+        engine_bloom_hash_join_and_bulk_import();
 #ifdef IDBS_ENGINE_FAILURE_TESTS
         engine_write_and_cleanup_failures();
 #endif
