@@ -228,7 +228,7 @@ int main(int argc, char* argv[])
 
         db::engine_options engine_opts;
         engine_opts.data_root = options.data_directory;
-        engine_opts.buffer_frames = 4096;
+        engine_opts.buffer_frames = 8192;
         engine_opts.result_buffer.memory_limit_bytes = 8 * 1024 * 1024;
         engine_opts.result_buffer.disk_limit_bytes = 128 * 1024 * 1024;
         engine_opts.result_buffer.temp_directory = std::filesystem::path(options.data_directory) / ".idbs_tmp";

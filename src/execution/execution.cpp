@@ -1,8 +1,10 @@
 #include <db/execution/execution.h>
+#include <db/common/bloom_filter.h>
 #include <db/parser/parser.h>
 #include <cmath>
 #include <limits>
 #include <algorithm>
+#include <queue>
 #include <utility>
 #include <db/storage/buffer_pool.h>
 #include <db/storage/file_manager.h>
@@ -1531,11 +1533,12 @@ void seq_scan_executor::do_close() noexcept
 
 std::optional<row> seq_scan_executor::do_next()
 {
-    std::optional<scan_item> next_ = scan_->next();
-    if(!next_)
+    rid id_val;
+    const std::byte* raw = nullptr;
+    if(!scan_->next_raw(id_val,raw))
         return std::nullopt;
     const row_codec & codec_ = lease_->codec();
-    return codec_.decode(next_->bytes);
+    return codec_.decode_raw(raw,codec_.record_size());
 }
 
 namespace
@@ -2019,6 +2022,9 @@ struct mutation_service::cache
         index_id id = invalid_index_id;
         index_origin origin = index_origin::explicit_index;
         std::vector<std::size_t> ordinals;
+        bool bloom_attempted = false;
+        bool bloom_ready = false;
+        blocked_bloom_filter bloom;
     };
 
     struct outgoing_fk_meta
@@ -2045,7 +2051,100 @@ struct mutation_service::cache
         std::vector<outgoing_fk_meta> outgoing_fks;
         bool incoming_loaded = false;
         std::vector<incoming_fk_meta> incoming_fks;
+        std::uint64_t insert_ops = 0;
+        bool bloom_disabled = false;
     };
+
+    static std::uint64_t hash_index_key(const index_key& key) noexcept
+    {
+        std::uint64_t h = 0x9e3779b97f4a7c15ULL ^ static_cast<std::uint64_t>(key.size());
+        for(const value& v : key)
+            h = bloom_detail::hash_value(v, h);
+        return h;
+    }
+
+    static std::uint64_t hash_raw_index_key(const std::byte* raw,
+                                            const std::vector<column_spec>& cols,
+                                            const std::vector<std::size_t>& offsets) noexcept
+    {
+        std::uint64_t h = 0x9e3779b97f4a7c15ULL ^ static_cast<std::uint64_t>(cols.size());
+        for(std::size_t i = 0; i < cols.size(); ++i)
+        {
+            const std::byte* ptr = raw + offsets[i];
+            switch(cols[i].type)
+            {
+                case data_type::INT:
+                {
+                    const auto v = static_cast<std::int32_t>(read_u32(ptr));
+                    h = bloom_detail::hash_value(value{v}, h);
+                    break;
+                }
+                case data_type::DATE:
+                {
+                    const date_value d{static_cast<std::int32_t>(read_u32(ptr))};
+                    h = bloom_detail::hash_value(value{d}, h);
+                    break;
+                }
+                case data_type::FLOAT:
+                {
+                    const std::uint64_t bits = read_u64(ptr);
+                    double d = 0.0;
+                    std::memcpy(&d, &bits, sizeof(d));
+                    h = bloom_detail::hash_value(value{d}, h);
+                    break;
+                }
+                case data_type::VARCHAR:
+                {
+                    const auto len = static_cast<std::uint16_t>(
+                        static_cast<std::uint16_t>(ptr[0]) | (static_cast<std::uint16_t>(ptr[1]) << 8));
+                    const std::uint64_t tag = 3; // std::string alternative index in value
+                    const std::uint64_t seed = bloom_detail::splitmix64(h ^ (tag * 0x9e3779b97f4a7c15ULL));
+                    h = bloom_detail::hash_bytes(ptr + 2, len, seed);
+                    break;
+                }
+            }
+        }
+        return h;
+    }
+
+    static void maybe_init_bloom(table_lease& table, table_meta& meta, index_entry_meta& idx_meta)
+    {
+        if(meta.bloom_disabled || idx_meta.bloom_attempted || meta.insert_ops < 128)
+            return;
+        idx_meta.bloom_attempted = true;
+        const bplus_tree& tree = table.index(idx_meta.id);
+        const std::uint64_t existing = tree.entry_count();
+        if(existing > 500'000)
+            return;
+        const auto& cols = tree.codec().columns();
+        std::vector<std::size_t> offsets(cols.size(), 0);
+        std::size_t off = (cols.size() + 7u) / 8u;
+        for(std::size_t i = 0; i < cols.size(); ++i)
+        {
+            offsets[i] = off;
+            switch(cols[i].type)
+            {
+                case data_type::INT:
+                case data_type::DATE: off += 4; break;
+                case data_type::FLOAT: off += 8; break;
+                case data_type::VARCHAR: off += static_cast<std::size_t>(cols[i].max_length) + 2u; break;
+            }
+        }
+        idx_meta.bloom.reset(std::max<std::size_t>(4096, static_cast<std::size_t>(existing) * 2),
+                             2 * 1024 * 1024, 12);
+        tree.for_each_raw_key([&](const std::byte* raw, std::uint32_t)
+        {
+            idx_meta.bloom.insert_hash(hash_raw_index_key(raw, cols, offsets));
+        });
+        idx_meta.bloom_ready = true;
+    }
+
+    static void invalidate_blooms(table_meta& meta) noexcept
+    {
+        meta.bloom_disabled = true;
+        for(auto& idx : meta.indexes)
+            idx.bloom_ready = false;
+    }
 
     std::unordered_map<table_id,table_meta> tables;
 
@@ -2063,7 +2162,11 @@ struct mutation_service::cache
             if(idx.state != index_state::ready)
                 continue;
             std::size_t pos = meta.indexes.size();
-            meta.indexes.push_back({idx.id,idx.origin,resolve_index_ordinals(schema,idx.columns)});
+            index_entry_meta em;
+            em.id = idx.id;
+            em.origin = idx.origin;
+            em.ordinals = resolve_index_ordinals(schema,idx.columns);
+            meta.indexes.push_back(std::move(em));
             if(schema.primary_key && schema.primary_key->index == idx.id)
                 meta.pk_index_pos = pos;
         }
@@ -2160,29 +2263,40 @@ mutation_result mutation_service::insert(table_lease& table, const row& values, 
 
     const table_schema& schema = table.schema();
     std::vector<std::pair<index_id,index_key>> index_inserts;
+    cache::table_meta* table_meta_ptr = nullptr;
     if(!schema.indexes.empty() || schema.primary_key || !schema.foreign_keys.empty())
     {
         if(!cache_)
             cache_ = std::make_unique<cache>();
         cache::table_meta& meta = cache_->get_table(table,catalog_);
+        table_meta_ptr = &meta;
+        ++meta.insert_ops;
 
         std::optional<index_key> new_pk_key;
         if(meta.pk_index_pos.has_value())
         {
-            const auto& pk_meta = meta.indexes[*meta.pk_index_pos];
+            auto& pk_meta = meta.indexes[*meta.pk_index_pos];
             new_pk_key = extract_row_key(values,pk_meta.ordinals);
             if(!new_pk_key)
                 throw db_error(error_code::not_null_violation,"primary key column cannot be NULL");
-            if(table.index(pk_meta.id).contains(*new_pk_key))
+            cache::maybe_init_bloom(table,meta,pk_meta);
+            const bool maybe_exists = !pk_meta.bloom_ready ||
+                pk_meta.bloom.might_contain_hash(cache::hash_index_key(*new_pk_key));
+            if(maybe_exists && table.index(pk_meta.id).contains(*new_pk_key))
                 throw db_error(error_code::duplicate_key,"duplicate primary key");
         }
 
-        for(const auto& idx_meta : meta.indexes)
+        for(auto& idx_meta : meta.indexes)
         {
             if(idx_meta.origin != index_origin::unique)
                 continue;
             std::optional<index_key> key = extract_row_key(values,idx_meta.ordinals);
-            if(key && table.index(idx_meta.id).contains(*key))
+            if(!key)
+                continue;
+            cache::maybe_init_bloom(table,meta,idx_meta);
+            const bool maybe_exists = !idx_meta.bloom_ready ||
+                idx_meta.bloom.might_contain_hash(cache::hash_index_key(*key));
+            if(maybe_exists && table.index(idx_meta.id).contains(*key))
                 throw db_error(error_code::duplicate_key,"duplicate unique key");
         }
 
@@ -2217,6 +2331,15 @@ mutation_result mutation_service::insert(table_lease& table, const row& values, 
     rid id_ = records_.insert(bytes_);
     for(const auto& entry : index_inserts)
         table.index(entry.first).insert(entry.second,id_);
+    if(table_meta_ptr && !table_meta_ptr->bloom_disabled)
+    {
+        for(const auto& entry : index_inserts)
+        {
+            for(auto& idx_meta : table_meta_ptr->indexes)
+                if(idx_meta.id == entry.first && idx_meta.bloom_ready)
+                    idx_meta.bloom.insert_hash(cache::hash_index_key(entry.second));
+        }
+    }
     ctx.completed_rows += 1;
     ctx.phase = statement_phase::between_rows;
     return {id_,true};
@@ -2255,6 +2378,7 @@ mutation_result mutation_service::update(table_lease& table, rid id, const row& 
         if(!cache_)
             cache_ = std::make_unique<cache>();
         cache::table_meta& meta = cache_->get_table(table,catalog_);
+        cache::invalidate_blooms(meta);
 
         std::optional<index_key> old_pk_key;
         std::optional<index_key> new_pk_key;
@@ -2382,6 +2506,7 @@ mutation_result mutation_service::erase(table_lease& table, rid id, statement_co
         if(!cache_)
             cache_ = std::make_unique<cache>();
         cache::table_meta& meta = cache_->get_table(table,catalog_);
+        cache::invalidate_blooms(meta);
 
         if(meta.pk_index_pos.has_value())
         {
@@ -3387,16 +3512,551 @@ double parse_import_float(std::string_view field)
     // Reject leading/trailing whitespace so malformed tokens don't slip past strtod.
     if(field.front() == ' ' || field.front() == '\t' || field.back() == ' ' || field.back() == '\t')
         throw db_error(error_code::type_mismatch,"whitespace in FLOAT field in import");
-    std::string copy(field);
+    char stack_buf[128];
+    std::string heap_copy;
+    const char* cstr = nullptr;
+    if(field.size() < sizeof(stack_buf))
+    {
+        std::memcpy(stack_buf,field.data(),field.size());
+        stack_buf[field.size()] = '\0';
+        cstr = stack_buf;
+    }
+    else
+    {
+        heap_copy.assign(field.data(),field.size());
+        cstr = heap_copy.c_str();
+    }
     char* end = nullptr;
     errno = 0;
-    double val = std::strtod(copy.c_str(),&end);
-    if(end != copy.c_str() + copy.size())
+    double val = std::strtod(cstr,&end);
+    if(end != cstr + field.size())
         throw db_error(error_code::type_mismatch,"invalid FLOAT field in import");
     if(errno == ERANGE || !std::isfinite(val))
         throw db_error(error_code::value_out_of_range,"FLOAT field out of range in import");
     return val;
 }
+
+// ---------- Bulk import helpers (raw key encoding, FK sorted cache, external sort + bulk load) ----------
+
+std::vector<std::size_t> compute_key_col_offsets(const std::vector<column_spec>& cols)
+{
+    std::vector<std::size_t> offsets(cols.size(),0);
+    std::size_t off = (cols.size() + 7u) / 8u;
+    for(std::size_t i = 0;i < cols.size();++i)
+    {
+        offsets[i] = off;
+        switch(cols[i].type)
+        {
+            case data_type::INT:
+            case data_type::DATE:
+                off += 4;
+                break;
+            case data_type::FLOAT:
+                off += 8;
+                break;
+            case data_type::VARCHAR:
+                off += static_cast<std::size_t>(cols[i].max_length) + 2u;
+                break;
+        }
+    }
+    return offsets;
+}
+
+bool encode_raw_index_key(const row& r,
+                          const std::vector<std::size_t>& ordinals,
+                          const std::vector<column_spec>& cols,
+                          const std::vector<std::size_t>& offsets,
+                          std::uint32_t key_size,
+                          std::byte* out)
+{
+    std::memset(out,0,key_size);
+    for(std::size_t i = 0;i < ordinals.size();++i)
+    {
+        const value& v = r[ordinals[i]];
+        if(std::holds_alternative<std::monostate>(v))
+            return false;
+        std::byte* dst = out + offsets[i];
+        switch(cols[i].type)
+        {
+            case data_type::INT:
+                write_u32(dst,static_cast<std::uint32_t>(std::get<std::int32_t>(v)));
+                break;
+            case data_type::DATE:
+                write_u32(dst,static_cast<std::uint32_t>(std::get<date_value>(v).encoded));
+                break;
+            case data_type::FLOAT:
+            {
+                const double d = std::get<double>(v);
+                std::uint64_t bits = 0;
+                std::memcpy(&bits,&d,sizeof(bits));
+                write_u64(dst,bits);
+                break;
+            }
+            case data_type::VARCHAR:
+            {
+                const std::string& s = std::get<std::string>(v);
+                const auto len = static_cast<std::uint16_t>(s.size());
+                dst[0] = static_cast<std::byte>(len & 0xffu);
+                dst[1] = static_cast<std::byte>((len >> 8) & 0xffu);
+                if(len > 0)
+                    std::memcpy(dst + 2,s.data(),len);
+                break;
+            }
+        }
+    }
+    return true;
+}
+
+int compare_raw_key_bytes(const std::byte* lhs,
+                          const std::byte* rhs,
+                          const std::vector<column_spec>& cols,
+                          const std::vector<std::size_t>& offsets) noexcept
+{
+    for(std::size_t i = 0;i < cols.size();++i)
+    {
+        const std::byte* lp = lhs + offsets[i];
+        const std::byte* rp = rhs + offsets[i];
+        switch(cols[i].type)
+        {
+            case data_type::INT:
+            case data_type::DATE:
+            {
+                const auto lv = static_cast<std::int32_t>(read_u32(lp));
+                const auto rv = static_cast<std::int32_t>(read_u32(rp));
+                if(lv < rv) return -1;
+                if(lv > rv) return 1;
+                break;
+            }
+            case data_type::FLOAT:
+            {
+                const std::uint64_t lb = read_u64(lp);
+                const std::uint64_t rb = read_u64(rp);
+                double lv = 0.0, rv = 0.0;
+                std::memcpy(&lv,&lb,sizeof(lv));
+                std::memcpy(&rv,&rb,sizeof(rv));
+                if(lv < rv) return -1;
+                if(lv > rv) return 1;
+                break;
+            }
+            case data_type::VARCHAR:
+            {
+                const auto llen = static_cast<std::uint16_t>(
+                    static_cast<std::uint16_t>(lp[0]) | (static_cast<std::uint16_t>(lp[1]) << 8));
+                const auto rlen = static_cast<std::uint16_t>(
+                    static_cast<std::uint16_t>(rp[0]) | (static_cast<std::uint16_t>(rp[1]) << 8));
+                const std::string_view lsv(reinterpret_cast<const char*>(lp + 2),llen);
+                const std::string_view rsv(reinterpret_cast<const char*>(rp + 2),rlen);
+                const int cmp = lsv.compare(rsv);
+                if(cmp < 0) return -1;
+                if(cmp > 0) return 1;
+                break;
+            }
+        }
+    }
+    return 0;
+}
+
+int compare_raw_entry_bytes(const std::byte* lhs,
+                            const std::byte* rhs,
+                            std::uint32_t key_size,
+                            const std::vector<column_spec>& cols,
+                            const std::vector<std::size_t>& offsets) noexcept
+{
+    const int kc = compare_raw_key_bytes(lhs,rhs,cols,offsets);
+    if(kc != 0)
+        return kc;
+    const page_id lpid = read_u64(lhs + key_size);
+    const page_id rpid = read_u64(rhs + key_size);
+    if(lpid < rpid) return -1;
+    if(lpid > rpid) return 1;
+    const slot_id lsid = read_u32(lhs + key_size + 8);
+    const slot_id rsid = read_u32(rhs + key_size + 8);
+    if(lsid < rsid) return -1;
+    if(lsid > rsid) return 1;
+    return 0;
+}
+
+inline std::uint64_t pack_int2_key(std::int32_t a,std::int32_t b) noexcept
+{
+    const auto ua = static_cast<std::uint32_t>(a) ^ 0x80000000u;
+    const auto ub = static_cast<std::uint32_t>(b) ^ 0x80000000u;
+    return (static_cast<std::uint64_t>(ua) << 32) | static_cast<std::uint64_t>(ub);
+}
+
+struct fk_parent_checker
+{
+    enum class lookup_mode { int1_vec, int2_vec, tree_lookup };
+
+    std::vector<std::size_t> child_ordinals;
+    std::optional<table_lease> parent_lease;
+    index_id parent_pk_index = invalid_index_id;
+    lookup_mode mode = lookup_mode::tree_lookup;
+    std::vector<std::int32_t> int1_keys;
+    std::vector<std::uint64_t> int2_keys;
+    bool has_last_ok = false;
+    std::int32_t last_int1 = 0;
+    std::uint64_t last_int2 = 0;
+
+    bool check(const row& r)
+    {
+        if(mode == lookup_mode::int1_vec)
+        {
+            const value& v = r[child_ordinals[0]];
+            if(std::holds_alternative<std::monostate>(v))
+                return true;
+            const std::int32_t k = std::get<std::int32_t>(v);
+            if(has_last_ok && k == last_int1)
+                return true;
+            if(!std::binary_search(int1_keys.begin(),int1_keys.end(),k))
+                return false;
+            has_last_ok = true;
+            last_int1 = k;
+            return true;
+        }
+        if(mode == lookup_mode::int2_vec)
+        {
+            const value& v0 = r[child_ordinals[0]];
+            const value& v1 = r[child_ordinals[1]];
+            if(std::holds_alternative<std::monostate>(v0) || std::holds_alternative<std::monostate>(v1))
+                return true;
+            const std::uint64_t k = pack_int2_key(std::get<std::int32_t>(v0),std::get<std::int32_t>(v1));
+            if(has_last_ok && k == last_int2)
+                return true;
+            if(!std::binary_search(int2_keys.begin(),int2_keys.end(),k))
+                return false;
+            has_last_ok = true;
+            last_int2 = k;
+            return true;
+        }
+        std::optional<index_key> key = extract_row_key(r,child_ordinals);
+        if(!key)
+            return true;
+        return parent_lease->index(parent_pk_index).contains(*key);
+    }
+};
+
+struct bulk_index_collector
+{
+    index_id id = invalid_index_id;
+    index_origin origin = index_origin::explicit_index;
+    std::vector<std::size_t> ordinals;
+    std::vector<column_spec> cols;
+    std::vector<std::size_t> offsets;
+    std::uint32_t key_size = 0;
+    std::size_t stride = 0;
+    std::size_t run_budget_bytes = 4 * 1024 * 1024;
+    std::filesystem::path temp_dir;
+
+    std::vector<std::byte> mem_buf;
+    std::vector<std::filesystem::path> run_files;
+    bool run_sorted = true;
+    std::vector<std::byte> last_item;
+    bool has_last_item = false;
+
+    std::vector<std::byte> last_unique_key;
+    std::vector<std::vector<std::byte>> group_unique_keys;
+    bool has_last_unique = false;
+
+    ~bulk_index_collector() noexcept
+    {
+        cleanup_runs();
+    }
+
+    void cleanup_runs() noexcept
+    {
+        for(const auto& p : run_files)
+        {
+            std::error_code ec;
+            std::filesystem::remove(p,ec);
+        }
+        run_files.clear();
+    }
+
+    static std::filesystem::path make_temp_path(const std::filesystem::path& dir)
+    {
+        static std::atomic<std::uint64_t> counter{0};
+        std::filesystem::path base = dir.empty() ? std::filesystem::temp_directory_path() : dir;
+        std::filesystem::create_directories(base);
+        const std::uint64_t seq = ++counter;
+        return base / ("idbs_bulk_idx_" + std::to_string(seq) + ".tmp");
+    }
+
+    int compare_first_col(const std::byte* lhs,const std::byte* rhs) const noexcept
+    {
+        const std::byte* lp = lhs + offsets[0];
+        const std::byte* rp = rhs + offsets[0];
+        switch(cols[0].type)
+        {
+            case data_type::INT:
+            case data_type::DATE:
+            {
+                const auto lv = static_cast<std::int32_t>(read_u32(lp));
+                const auto rv = static_cast<std::int32_t>(read_u32(rp));
+                return lv < rv ? -1 : (lv > rv ? 1 : 0);
+            }
+            case data_type::FLOAT:
+            {
+                const std::uint64_t lb = read_u64(lp);
+                const std::uint64_t rb = read_u64(rp);
+                double lv = 0.0, rv = 0.0;
+                std::memcpy(&lv,&lb,sizeof(lv));
+                std::memcpy(&rv,&rb,sizeof(rv));
+                return lv < rv ? -1 : (lv > rv ? 1 : 0);
+            }
+            case data_type::VARCHAR:
+            {
+                const auto llen = static_cast<std::uint16_t>(
+                    static_cast<std::uint16_t>(lp[0]) | (static_cast<std::uint16_t>(lp[1]) << 8));
+                const auto rlen = static_cast<std::uint16_t>(
+                    static_cast<std::uint16_t>(rp[0]) | (static_cast<std::uint16_t>(rp[1]) << 8));
+                const std::string_view lsv(reinterpret_cast<const char*>(lp + 2),llen);
+                const std::string_view rsv(reinterpret_cast<const char*>(rp + 2),rlen);
+                const int cmp = lsv.compare(rsv);
+                return cmp < 0 ? -1 : (cmp > 0 ? 1 : 0);
+            }
+        }
+        return 0;
+    }
+
+    bool check_monotonic_unique(const std::byte* raw_key) const noexcept
+    {
+        if(!has_last_unique)
+            return true;
+        if(cols.size() == 1)
+            return compare_first_col(raw_key,last_unique_key.data()) > 0;
+        const int c0 = compare_first_col(raw_key,last_unique_key.data());
+        if(c0 > 0)
+            return true;
+        if(c0 < 0 || group_unique_keys.size() >= 256)
+            return false;
+        for(const auto& existing : group_unique_keys)
+            if(compare_raw_key_bytes(raw_key,existing.data(),cols,offsets) == 0)
+                return false;
+        return true;
+    }
+
+    void record_unique_key(const std::byte* raw_key)
+    {
+        if(cols.size() > 1)
+        {
+            if(!has_last_unique || compare_first_col(raw_key,last_unique_key.data()) > 0)
+                group_unique_keys.clear();
+            group_unique_keys.emplace_back(raw_key,raw_key + key_size);
+        }
+        last_unique_key.assign(raw_key,raw_key + key_size);
+        has_last_unique = true;
+    }
+
+    void flush_run()
+    {
+        if(mem_buf.empty())
+            return;
+        const std::size_t count = mem_buf.size() / stride;
+        std::filesystem::path run_path = make_temp_path(temp_dir);
+        std::ofstream out(run_path,std::ios::binary | std::ios::trunc);
+        if(!out)
+        {
+            error_context ec;
+            ec.operation = "import.bulk.open";
+            ec.path = run_path.string();
+            throw db_error(error_code::io_error,"failed creating bulk index run file",std::move(ec));
+        }
+        std::vector<char> io_buf(64 * 1024);
+        out.rdbuf()->pubsetbuf(io_buf.data(),static_cast<std::streamsize>(io_buf.size()));
+
+        if(run_sorted)
+        {
+            out.write(reinterpret_cast<const char*>(mem_buf.data()),
+                      static_cast<std::streamsize>(mem_buf.size()));
+        }
+        else
+        {
+            std::vector<std::uint32_t> order(count);
+            for(std::size_t i = 0;i < count;++i)
+                order[i] = static_cast<std::uint32_t>(i);
+            std::sort(order.begin(),order.end(),[&](std::uint32_t a,std::uint32_t b)
+            {
+                return compare_raw_entry_bytes(
+                    mem_buf.data() + static_cast<std::size_t>(a) * stride,
+                    mem_buf.data() + static_cast<std::size_t>(b) * stride,
+                    key_size,cols,offsets) < 0;
+            });
+            for(std::uint32_t idx : order)
+            {
+                out.write(reinterpret_cast<const char*>(mem_buf.data() + static_cast<std::size_t>(idx) * stride),
+                          static_cast<std::streamsize>(stride));
+            }
+        }
+        out.flush();
+        if(!out)
+        {
+            error_context ec;
+            ec.operation = "import.bulk.write";
+            ec.path = run_path.string();
+            throw db_error(error_code::io_error,"failed writing bulk index run file",std::move(ec));
+        }
+        run_files.push_back(std::move(run_path));
+        mem_buf.clear();
+        run_sorted = true;
+        has_last_item = false;
+    }
+
+    void append(const std::byte* raw_key,rid id_val)
+    {
+        if(mem_buf.size() + stride > run_budget_bytes && !mem_buf.empty())
+            flush_run();
+
+        const std::size_t old_sz = mem_buf.size();
+        mem_buf.resize(old_sz + stride);
+        std::byte* dst = mem_buf.data() + old_sz;
+        std::memcpy(dst,raw_key,key_size);
+        write_u64(dst + key_size,id_val.pid);
+        write_u32(dst + key_size + 8,id_val.sid);
+
+        if(run_sorted && has_last_item)
+        {
+            if(compare_raw_entry_bytes(last_item.data(),dst,key_size,cols,offsets) >= 0)
+                run_sorted = false;
+        }
+        if(run_sorted)
+        {
+            last_item.assign(dst,dst + stride);
+            has_last_item = true;
+        }
+    }
+
+    void finish_into_tree(bplus_tree& tree)
+    {
+        if(run_files.empty())
+        {
+            if(mem_buf.empty())
+                return;
+            const std::size_t count = mem_buf.size() / stride;
+            if(run_sorted)
+            {
+                std::size_t pos = 0;
+                tree.bulk_load_empty([&](std::byte* key_out,rid& rid_out) -> bool
+                {
+                    if(pos >= count)
+                        return false;
+                    const std::byte* src = mem_buf.data() + pos * stride;
+                    std::memcpy(key_out,src,key_size);
+                    rid_out.pid = read_u64(src + key_size);
+                    rid_out.sid = read_u32(src + key_size + 8);
+                    ++pos;
+                    return true;
+                });
+            }
+            else
+            {
+                std::vector<std::uint32_t> order(count);
+                for(std::size_t i = 0;i < count;++i)
+                    order[i] = static_cast<std::uint32_t>(i);
+                std::sort(order.begin(),order.end(),[&](std::uint32_t a,std::uint32_t b)
+                {
+                    return compare_raw_entry_bytes(
+                        mem_buf.data() + static_cast<std::size_t>(a) * stride,
+                        mem_buf.data() + static_cast<std::size_t>(b) * stride,
+                        key_size,cols,offsets) < 0;
+                });
+                std::size_t pos = 0;
+                tree.bulk_load_empty([&](std::byte* key_out,rid& rid_out) -> bool
+                {
+                    if(pos >= count)
+                        return false;
+                    const std::byte* src = mem_buf.data() + static_cast<std::size_t>(order[pos]) * stride;
+                    std::memcpy(key_out,src,key_size);
+                    rid_out.pid = read_u64(src + key_size);
+                    rid_out.sid = read_u32(src + key_size + 8);
+                    ++pos;
+                    return true;
+                });
+            }
+            mem_buf.clear();
+            mem_buf.shrink_to_fit();
+            return;
+        }
+
+        if(!mem_buf.empty())
+            flush_run();
+        mem_buf.clear();
+        mem_buf.shrink_to_fit();
+
+        struct run_reader
+        {
+            std::ifstream stream;
+            std::vector<char> io_buf;
+            std::vector<std::byte> head;
+            bool valid = false;
+
+            explicit run_reader(const std::filesystem::path& path,std::size_t stride_bytes)
+                : io_buf(32 * 1024), head(stride_bytes)
+            {
+                stream.rdbuf()->pubsetbuf(io_buf.data(),static_cast<std::streamsize>(io_buf.size()));
+                stream.open(path,std::ios::binary);
+                if(!stream)
+                {
+                    error_context ec;
+                    ec.operation = "import.bulk.read_open";
+                    ec.path = path.string();
+                    throw db_error(error_code::io_error,"failed opening bulk index run file",std::move(ec));
+                }
+                advance(stride_bytes);
+            }
+
+            void advance(std::size_t stride_bytes)
+            {
+                stream.read(reinterpret_cast<char*>(head.data()),static_cast<std::streamsize>(stride_bytes));
+                if(stream.gcount() == static_cast<std::streamsize>(stride_bytes))
+                {
+                    valid = true;
+                    return;
+                }
+                if(stream.gcount() == 0 && stream.eof())
+                {
+                    valid = false;
+                    return;
+                }
+                throw db_error(error_code::io_error,"truncated bulk index run file");
+            }
+        };
+
+        std::vector<std::unique_ptr<run_reader>> readers;
+        readers.reserve(run_files.size());
+        for(const auto& p : run_files)
+            readers.push_back(std::make_unique<run_reader>(p,stride));
+
+        auto cmp_idx = [&](std::size_t a,std::size_t b)
+        {
+            return compare_raw_entry_bytes(
+                readers[a]->head.data(),readers[b]->head.data(),
+                key_size,cols,offsets) > 0; // min-heap
+        };
+        std::priority_queue<std::size_t,std::vector<std::size_t>,decltype(cmp_idx)> heap(cmp_idx);
+        for(std::size_t i = 0;i < readers.size();++i)
+            if(readers[i]->valid)
+                heap.push(i);
+
+        tree.bulk_load_empty([&](std::byte* key_out,rid& rid_out) -> bool
+        {
+            if(heap.empty())
+                return false;
+            const std::size_t best = heap.top();
+            heap.pop();
+            const std::byte* src = readers[best]->head.data();
+            std::memcpy(key_out,src,key_size);
+            rid_out.pid = read_u64(src + key_size);
+            rid_out.sid = read_u32(src + key_size + 8);
+            readers[best]->advance(stride);
+            if(readers[best]->valid)
+                heap.push(best);
+            return true;
+        });
+
+        readers.clear();
+        cleanup_runs();
+    }
+};
 
 } // namespace
 
@@ -3436,20 +4096,8 @@ std::uint64_t import_service::load(const import_request& request,statement_conte
     for(std::size_t i = 0;i < schema.columns.size();++i)
         col_nullable[i] = column_nullable(schema,schema.columns[i]);
 
-    mutation_service mutations(&catalog_);
-    std::string line;
-    std::size_t line_number = 0;
-    row parsed_row(schema.columns.size());
-
-    while(std::getline(input,line))
+    auto parse_csv_line = [&](const std::string& line,row& out_row)
     {
-        ++line_number;
-        ctx.input_line = line_number;
-        ctx.phase = statement_phase::preparing;
-
-        if(!line.empty() && line.back() == '\r')
-            line.pop_back();
-
         const std::size_t col_count = schema.columns.size();
         std::size_t col_idx = 0;
         std::size_t start = 0;
@@ -3468,29 +4116,32 @@ std::uint64_t import_service::load(const import_request& request,statement_conte
             {
                 if(!col_nullable[col_idx])
                     throw db_error(error_code::not_null_violation,"NULL in non-nullable import column");
-                parsed_row[col_idx] = std::monostate{};
+                out_row[col_idx] = std::monostate{};
             }
             else
             {
                 switch(col.type)
                 {
                     case data_type::INT:
-                        parsed_row[col_idx] = parse_import_int(field);
+                        out_row[col_idx] = parse_import_int(field);
                         break;
                     case data_type::FLOAT:
-                        parsed_row[col_idx] = parse_import_float(field);
+                        out_row[col_idx] = parse_import_float(field);
                         break;
                     case data_type::VARCHAR:
                         if(field.size() > col.max_length)
                             throw db_error(error_code::value_out_of_range,"import string exceeds column width");
-                        parsed_row[col_idx] = std::string(field);
+                        if(auto* existing = std::get_if<std::string>(&out_row[col_idx]))
+                            existing->assign(field.data(),field.size());
+                        else
+                            out_row[col_idx] = std::string(field);
                         break;
                     case data_type::DATE:
                     {
                         std::optional<date_value> d = parse_date(field);
                         if(!d)
                             throw db_error(error_code::value_out_of_range,"invalid DATE field in import");
-                        parsed_row[col_idx] = *d;
+                        out_row[col_idx] = *d;
                         break;
                     }
                 }
@@ -3503,7 +4154,257 @@ std::uint64_t import_service::load(const import_request& request,statement_conte
 
         if(col_idx != col_count)
             throw db_error(error_code::invalid_argument,"too few columns in import row");
+    };
 
+    // Determine whether we can use the fast empty-table bulk loading path.
+    bool can_bulk_load = (table.records().record_count() == 0);
+    std::vector<const index_schema*> ready_indexes;
+    for(const index_schema& idx : schema.indexes)
+    {
+        if(idx.state != index_state::ready)
+            continue;
+        ready_indexes.push_back(&idx);
+        if(can_bulk_load && table.index(idx.id).entry_count() != 0)
+            can_bulk_load = false;
+    }
+    if(ready_indexes.empty())
+        can_bulk_load = false;
+    if(schema.primary_key)
+    {
+        bool pk_found = false;
+        for(const index_schema* idx : ready_indexes)
+            if(idx->id == schema.primary_key->index)
+                pk_found = true;
+        if(!pk_found)
+            can_bulk_load = false;
+    }
+    for(const foreign_key_schema& fk : schema.foreign_keys)
+    {
+        if(fk.parent_table == schema.id)
+        {
+            can_bulk_load = false; // Self-referencing FK uses incremental path.
+            break;
+        }
+    }
+
+    mutation_service mutations(&catalog_);
+    std::string line;
+    std::size_t line_number = 0;
+    row parsed_row(schema.columns.size());
+
+    if(can_bulk_load)
+    {
+        // Build outgoing FK parent checkers (preload small/medium 1-INT and 2-INT parent PKs).
+        std::vector<fk_parent_checker> fk_checkers;
+        fk_checkers.reserve(schema.foreign_keys.size());
+        std::size_t fk_mem_budget = 12 * 1024 * 1024;
+        for(const foreign_key_schema& fk : schema.foreign_keys)
+        {
+            fk_parent_checker checker;
+            checker.child_ordinals = resolve_index_ordinals(schema,fk.child_columns);
+            checker.parent_lease.emplace(catalog_.open_table(fk.parent_table));
+            const table_schema& parent_schema = checker.parent_lease->schema();
+            if(!parent_schema.primary_key)
+                throw db_error(error_code::invalid_format,"foreign key parent missing primary key");
+            checker.parent_pk_index = parent_schema.primary_key->index;
+            const bplus_tree& ptree = checker.parent_lease->index(checker.parent_pk_index);
+            const auto& pcols = ptree.codec().columns();
+            const std::uint64_t pcount = ptree.entry_count();
+            if(pcols.size() == 1 && pcols[0].type == data_type::INT &&
+               pcount <= fk_mem_budget / sizeof(std::int32_t))
+            {
+                checker.mode = fk_parent_checker::lookup_mode::int1_vec;
+                checker.int1_keys.reserve(static_cast<std::size_t>(pcount));
+                const std::size_t off0 = (pcols.size() + 7u) / 8u;
+                ptree.for_each_raw_key([&](const std::byte* raw,std::uint32_t)
+                {
+                    checker.int1_keys.push_back(static_cast<std::int32_t>(read_u32(raw + off0)));
+                });
+                fk_mem_budget -= checker.int1_keys.size() * sizeof(std::int32_t);
+            }
+            else if(pcols.size() == 2 && pcols[0].type == data_type::INT && pcols[1].type == data_type::INT &&
+                    pcount <= fk_mem_budget / sizeof(std::uint64_t))
+            {
+                checker.mode = fk_parent_checker::lookup_mode::int2_vec;
+                checker.int2_keys.reserve(static_cast<std::size_t>(pcount));
+                const std::size_t off0 = (pcols.size() + 7u) / 8u;
+                const std::size_t off1 = off0 + 4;
+                ptree.for_each_raw_key([&](const std::byte* raw,std::uint32_t)
+                {
+                    const auto a = static_cast<std::int32_t>(read_u32(raw + off0));
+                    const auto b = static_cast<std::int32_t>(read_u32(raw + off1));
+                    checker.int2_keys.push_back(pack_int2_key(a,b));
+                });
+                fk_mem_budget -= checker.int2_keys.size() * sizeof(std::uint64_t);
+            }
+            fk_checkers.push_back(std::move(checker));
+        }
+
+        // Build per-index raw-key bulk collectors within a strict 12 MB combined RAM budget.
+        std::vector<bulk_index_collector> collectors(ready_indexes.size());
+        std::optional<std::size_t> pk_collector_pos;
+        const std::size_t per_idx_budget = std::max<std::size_t>(
+            2 * 1024 * 1024,
+            (12 * 1024 * 1024) / std::max<std::size_t>(1,ready_indexes.size()));
+
+        std::size_t max_key_size = 0;
+        for(std::size_t i = 0;i < ready_indexes.size();++i)
+        {
+            const index_schema* idx = ready_indexes[i];
+            auto& col = collectors[i];
+            col.id = idx->id;
+            col.origin = idx->origin;
+            col.ordinals = resolve_index_ordinals(schema,idx->columns);
+            col.cols = table.index(idx->id).codec().columns();
+            col.offsets = compute_key_col_offsets(col.cols);
+            col.key_size = table.index(idx->id).key_size();
+            col.stride = static_cast<std::size_t>(col.key_size) + 12u;
+            col.run_budget_bytes = per_idx_budget;
+            max_key_size = std::max<std::size_t>(max_key_size,col.key_size);
+            if(schema.primary_key && schema.primary_key->index == idx->id)
+                pk_collector_pos = i;
+        }
+
+        std::vector<std::vector<std::byte>> row_keys(collectors.size());
+        std::vector<bool> row_key_present(collectors.size(),false);
+        for(std::size_t i = 0;i < collectors.size();++i)
+            row_keys[i].resize(collectors[i].key_size);
+
+        record_file& records_ = table.records();
+        const row_codec& codec_ = table.codec();
+        std::uint64_t bulk_rows = 0;
+        bool bulk_active = true;
+
+        auto flush_bulk_indexes = [&]()
+        {
+            if(bulk_rows == 0)
+            {
+                for(auto& c : collectors)
+                    c.cleanup_runs();
+                return;
+            }
+            // Free parent FK memory before building/merging indexes to minimize peak RSS.
+            fk_checkers.clear();
+            const statement_phase saved_phase = ctx.phase;
+            ctx.phase = statement_phase::applying_row;
+            for(auto& c : collectors)
+                c.finish_into_tree(table.index(c.id));
+            ctx.completed_rows = bulk_rows;
+            ctx.phase = saved_phase;
+        };
+
+        while(bulk_active && std::getline(input,line))
+        {
+            ++line_number;
+            ctx.input_line = line_number;
+            ctx.phase = statement_phase::preparing;
+
+            if(!line.empty() && line.back() == '\r')
+                line.pop_back();
+
+            try
+            {
+                parse_csv_line(line,parsed_row);
+
+                // Validate row encoding first (exact same check order as mutation_service::insert).
+                record_bytes encoded_row = codec_.encode(parsed_row);
+                if(bulk_rows == std::numeric_limits<std::uint64_t>::max())
+                    throw db_error(error_code::resource_limit,"completed row count exhausted");
+
+                // Encode index keys & check PK NOT NULL + monotonic uniqueness.
+                bool need_fallback = false;
+                for(std::size_t i = 0;i < collectors.size();++i)
+                {
+                    row_key_present[i] = encode_raw_index_key(
+                        parsed_row,collectors[i].ordinals,collectors[i].cols,
+                        collectors[i].offsets,collectors[i].key_size,row_keys[i].data());
+                    if(pk_collector_pos && i == *pk_collector_pos && !row_key_present[i])
+                        throw db_error(error_code::not_null_violation,"primary key column cannot be NULL");
+                    if(row_key_present[i] &&
+                       (collectors[i].origin == index_origin::primary_key ||
+                        collectors[i].origin == index_origin::unique))
+                    {
+                        if(!collectors[i].check_monotonic_unique(row_keys[i].data()))
+                            need_fallback = true;
+                    }
+                }
+
+                if(need_fallback)
+                {
+                    // Out-of-order or duplicate PK/UNIQUE: commit all prior rows cleanly into
+                    // the B+ trees, then process this row and the remainder incrementally.
+                    flush_bulk_indexes();
+                    bulk_active = false;
+                    ctx.phase = statement_phase::preparing;
+                    (void)mutations.insert(table,parsed_row,ctx);
+                    break;
+                }
+
+                // Check outgoing FKs against fast sorted parent key vectors.
+                for(auto& fk : fk_checkers)
+                {
+                    if(!fk.check(parsed_row))
+                        throw db_error(error_code::foreign_key_violation,"foreign key parent row does not exist");
+                }
+
+                // Commit row into heap & stage index entries.
+                ctx.phase = statement_phase::applying_row;
+                const rid id_val = records_.insert(encoded_row);
+                for(std::size_t i = 0;i < collectors.size();++i)
+                {
+                    if(!row_key_present[i])
+                        continue;
+                    if(collectors[i].origin == index_origin::primary_key ||
+                       collectors[i].origin == index_origin::unique)
+                        collectors[i].record_unique_key(row_keys[i].data());
+                    collectors[i].append(row_keys[i].data(),id_val);
+                }
+                ++bulk_rows;
+                ctx.phase = statement_phase::between_rows;
+            }
+            catch(...)
+            {
+                if(bulk_active && bulk_rows > 0)
+                {
+                    // Ensure all previously written heap rows have consistent indexes before propagating error.
+                    const statement_phase err_phase = ctx.phase;
+                    flush_bulk_indexes();
+                    ctx.phase = (err_phase == statement_phase::applying_row)
+                        ? statement_phase::applying_row
+                        : statement_phase::preparing;
+                }
+                throw;
+            }
+        }
+
+        if(bulk_active)
+        {
+            flush_bulk_indexes();
+            ctx.phase = statement_phase::between_rows;
+            if(input.bad())
+            {
+                error_context ec;
+                ec.operation = "import.read";
+                ec.path = request.input.string();
+                ec.os_error = errno;
+                throw db_error(error_code::io_error,"failed while reading import file",std::move(ec));
+            }
+            return ctx.completed_rows;
+        }
+    }
+
+    // Incremental path (non-empty table, self-referencing FK, no indexes, or post-fallback):
+    // mutation_service lazily enables per-index Blocked Bloom Filters for negative duplicate checks.
+    while(std::getline(input,line))
+    {
+        ++line_number;
+        ctx.input_line = line_number;
+        ctx.phase = statement_phase::preparing;
+
+        if(!line.empty() && line.back() == '\r')
+            line.pop_back();
+
+        parse_csv_line(line,parsed_row);
         (void)mutations.insert(table,parsed_row,ctx);
     }
 
