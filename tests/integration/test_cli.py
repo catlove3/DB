@@ -362,6 +362,35 @@ assert after.stdout == 'DATABASES\\n@\\n'
                 "id,body\n80,updated\n@\n",
             )
 
+    def test_cli_and_sql_import_examples(self):
+        bootstrap = (REPO_ROOT / "examples" / "import-bootstrap.sql").read_text(encoding="utf-8")
+        load_sql = (REPO_ROOT / "examples" / "import-load.sql").read_text(encoding="utf-8")
+        verify_sql = (REPO_ROOT / "examples" / "import-verify.sql").read_text(encoding="utf-8")
+        expected = (REPO_ROOT / "examples" / "import-verify.expected").read_text(encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            cli_root = Path(temporary) / "cli"
+            self.init_root(cli_root)
+            self.assertEqual(self.run_db("-b", "--data_dir", str(cli_root), input_text=bootstrap, cwd=REPO_ROOT).returncode, 0)
+            imp = self.run_db(
+                "-b", "--data_dir", str(cli_root), "-d", "import_demo",
+                "-t", "student", "-f", "examples/students.csv", cwd=REPO_ROOT,
+            )
+            self.assertEqual(imp.returncode, 0, imp.stderr)
+            ver = self.run_db("-b", "--data_dir", str(cli_root), "-d", "import_demo", input_text=verify_sql, cwd=REPO_ROOT)
+            self.assertEqual(ver.returncode, 0, ver.stderr)
+            self.assertEqual(ver.stdout, expected)
+
+            sql_root = Path(temporary) / "sql"
+            self.init_root(sql_root)
+            self.assertEqual(self.run_db("-b", "--data_dir", str(sql_root), input_text=bootstrap, cwd=REPO_ROOT).returncode, 0)
+            ld = self.run_db("-b", "--data_dir", str(sql_root), "-d", "import_demo", input_text=load_sql, cwd=REPO_ROOT)
+            self.assertEqual(ld.returncode, 0, ld.stderr)
+            self.assertEqual(ld.stdout, "rows\n3\n@\n")
+            ver2 = self.run_db("-b", "--data_dir", str(sql_root), "-d", "import_demo", input_text=verify_sql, cwd=REPO_ROOT)
+            self.assertEqual(ver2.returncode, 0, ver2.stderr)
+            self.assertEqual(ver2.stdout, expected)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

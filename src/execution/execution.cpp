@@ -3334,6 +3334,195 @@ void rid_spool::finalize()
 }
 
 /*
+    CLASS : IMPORT SERVICE
+    docs:
+        Stream delimited text line-by-line into a target table through mutation_service.
+        Preserve ctx.input_path and one-based ctx.input_line without overwriting
+        low-level storage error_context.path.
+*/
+
+namespace
+{
+
+std::int32_t parse_import_int(std::string_view field)
+{
+    if(field.empty())
+        throw db_error(error_code::type_mismatch,"empty INT field in import");
+    std::size_t pos = 0;
+    bool negative = false;
+    if(field[0] == '-' || field[0] == '+')
+    {
+        negative = (field[0] == '-');
+        pos = 1;
+        if(pos == field.size())
+            throw db_error(error_code::type_mismatch,"invalid INT field in import");
+    }
+    std::uint64_t limit = negative
+        ? static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()) + 1u
+        : static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max());
+    std::uint64_t acc = 0;
+    for(;pos < field.size();++pos)
+    {
+        char ch = field[pos];
+        if(ch < '0' || ch > '9')
+            throw db_error(error_code::type_mismatch,"invalid INT field in import");
+        std::uint64_t digit = static_cast<std::uint64_t>(ch - '0');
+        if(acc > (limit - digit) / 10u)
+            throw db_error(error_code::value_out_of_range,"INT field out of range in import");
+        acc = acc * 10u + digit;
+    }
+    if(negative)
+    {
+        if(acc == static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()) + 1u)
+            return std::numeric_limits<std::int32_t>::min();
+        return -static_cast<std::int32_t>(acc);
+    }
+    return static_cast<std::int32_t>(acc);
+}
+
+double parse_import_float(std::string_view field)
+{
+    if(field.empty())
+        throw db_error(error_code::type_mismatch,"empty FLOAT field in import");
+    // Reject leading/trailing whitespace so malformed tokens don't slip past strtod.
+    if(field.front() == ' ' || field.front() == '\t' || field.back() == ' ' || field.back() == '\t')
+        throw db_error(error_code::type_mismatch,"whitespace in FLOAT field in import");
+    std::string copy(field);
+    char* end = nullptr;
+    errno = 0;
+    double val = std::strtod(copy.c_str(),&end);
+    if(end != copy.c_str() + copy.size())
+        throw db_error(error_code::type_mismatch,"invalid FLOAT field in import");
+    if(errno == ERANGE || !std::isfinite(val))
+        throw db_error(error_code::value_out_of_range,"FLOAT field out of range in import");
+    return val;
+}
+
+} // namespace
+
+import_service::import_service(database_manager& catalog) noexcept : catalog_(catalog) {}
+
+std::uint64_t import_service::load(const import_request& request,statement_context& ctx)
+{
+    ctx.set_state(statement_phase::preparing,0,std::nullopt,std::nullopt);
+    if(request.delimiter == '\0' || request.delimiter == '\n' || request.delimiter == '\r')
+        throw db_error(error_code::feature_unsupported,"unsupported import delimiter");
+    if(request.input.empty() || request.input.native().find('\0') != std::string::npos)
+        throw db_error(error_code::invalid_argument,"invalid import file path");
+
+    table_lease table = catalog_.open_table(request.table);
+    const table_schema& schema = table.schema();
+
+    if(!std::filesystem::exists(request.input))
+        throw db_error(error_code::object_not_found,"import input file does not exist");
+    if(!std::filesystem::is_regular_file(request.input))
+        throw db_error(error_code::invalid_argument,"import input path is not a regular file");
+
+    std::ifstream input(request.input,std::ios::binary);
+    if(!input)
+    {
+        error_context ec;
+        ec.operation = "import.open";
+        ec.path = request.input.string();
+        ec.os_error = errno;
+        throw db_error(error_code::io_error,"failed to open import file",std::move(ec));
+    }
+    std::vector<char> io_buffer(64 * 1024);
+    input.rdbuf()->pubsetbuf(io_buffer.data(),static_cast<std::streamsize>(io_buffer.size()));
+
+    ctx.input_path = request.input.string();
+
+    std::vector<bool> col_nullable(schema.columns.size(),true);
+    for(std::size_t i = 0;i < schema.columns.size();++i)
+        col_nullable[i] = column_nullable(schema,schema.columns[i]);
+
+    mutation_service mutations(&catalog_);
+    std::string line;
+    std::size_t line_number = 0;
+    row parsed_row(schema.columns.size());
+
+    while(std::getline(input,line))
+    {
+        ++line_number;
+        ctx.input_line = line_number;
+        ctx.phase = statement_phase::preparing;
+
+        if(!line.empty() && line.back() == '\r')
+            line.pop_back();
+
+        const std::size_t col_count = schema.columns.size();
+        std::size_t col_idx = 0;
+        std::size_t start = 0;
+        const std::size_t len = line.size();
+
+        while(true)
+        {
+            std::size_t delim_pos = line.find(request.delimiter,start);
+            std::size_t end = (delim_pos == std::string::npos) ? len : delim_pos;
+            if(col_idx >= col_count)
+                throw db_error(error_code::invalid_argument,"too many columns in import row");
+
+            std::string_view field(line.data() + start,end - start);
+            const column_schema& col = schema.columns[col_idx];
+            if(field == "\\N")
+            {
+                if(!col_nullable[col_idx])
+                    throw db_error(error_code::not_null_violation,"NULL in non-nullable import column");
+                parsed_row[col_idx] = std::monostate{};
+            }
+            else
+            {
+                switch(col.type)
+                {
+                    case data_type::INT:
+                        parsed_row[col_idx] = parse_import_int(field);
+                        break;
+                    case data_type::FLOAT:
+                        parsed_row[col_idx] = parse_import_float(field);
+                        break;
+                    case data_type::VARCHAR:
+                        if(field.size() > col.max_length)
+                            throw db_error(error_code::value_out_of_range,"import string exceeds column width");
+                        parsed_row[col_idx] = std::string(field);
+                        break;
+                    case data_type::DATE:
+                    {
+                        std::optional<date_value> d = parse_date(field);
+                        if(!d)
+                            throw db_error(error_code::value_out_of_range,"invalid DATE field in import");
+                        parsed_row[col_idx] = *d;
+                        break;
+                    }
+                }
+            }
+            ++col_idx;
+            if(delim_pos == std::string::npos)
+                break;
+            start = delim_pos + 1;
+        }
+
+        if(col_idx != col_count)
+            throw db_error(error_code::invalid_argument,"too few columns in import row");
+
+        (void)mutations.insert(table,parsed_row,ctx);
+    }
+
+    if(input.bad())
+    {
+        error_context ec;
+        ec.operation = "import.read";
+        ec.path = request.input.string();
+        ec.os_error = errno;
+        throw db_error(error_code::io_error,"failed while reading import file",std::move(ec));
+    }
+
+    return ctx.completed_rows;
+}
+
+
+
+
+/*
     CLASS : ENGINE
     docs:
         Own options and, once implemented, the data-root lock and storage/catalog stack.
@@ -3703,6 +3892,15 @@ public:
         ddl.drop_foreign_key(statement.table.schema.id,statement.id,context_);
         return command_result{};
     }
+    statement_result operator()(const bound_load& statement)
+    {
+        if(statement.delimiter.size() != 1)
+            throw db_error(error_code::feature_unsupported,"only single-character import delimiters are supported");
+        import_service importer(catalog_);
+        std::uint64_t count = importer.load(
+            {statement.table.schema.id,statement.input_path,statement.delimiter[0]},context_);
+        return affected_rows_result{count};
+    }
     template<class Statement>
     statement_result operator()(const Statement&)
     {
@@ -3861,6 +4059,118 @@ statement_outcome engine::execute_sql(std::string_view sql)
     catch(...)
     {
         // Includes allocation failures while constructing either result variant.
+        state_ = engine_state::poisoned;
+        throw;
+    }
+}
+
+statement_outcome engine::import_file(const import_request& request)
+{
+    statement_context context;
+    try
+    {
+        if(state_ != engine_state::ready)
+        {
+            failure_info failure;
+            failure.code = error_code::resource_busy;
+            failure.message = "engine is not ready";
+            failure.effect = state_ == engine_state::closed ? failure_effect::unchanged : failure_effect::unknown;
+            failure.fatal = true;
+            return failure;
+        }
+        try
+        {
+            import_service importer(runtime_->catalog);
+            std::uint64_t rows = importer.load(request,context);
+            return statement_result{affected_rows_result{rows}};
+        }
+        catch(const db_error& error)
+        {
+            bool writing = context.phase == statement_phase::applying_row;
+            bool published = context.phase == statement_phase::metadata_published;
+            bool fatal = writing || published || !recoverable_engine_error(error.code());
+            if(fatal)
+                state_ = engine_state::poisoned;
+            failure_info failure;
+            failure.code = error.code();
+            failure.message = error.what();
+            failure.context = error.context();
+            failure.completed_rows = context.completed_rows;
+            failure.input_path = context.input_path;
+            failure.input_line = context.input_line;
+            failure.fatal = fatal;
+            failure.effect = published ? failure_effect::metadata_published :
+                fatal ? failure_effect::unknown :
+                context.completed_rows != 0 ? failure_effect::completed_prefix : failure_effect::unchanged;
+            return failure;
+        }
+        catch(const std::filesystem::filesystem_error& error)
+        {
+            state_ = engine_state::poisoned;
+            failure_info failure;
+            failure.code = error_code::io_error;
+            failure.message = error.what();
+            failure.context.path = error.path1().string();
+            failure.context.os_error = error.code().value();
+            failure.completed_rows = context.completed_rows;
+            failure.input_path = context.input_path;
+            failure.input_line = context.input_line;
+            failure.effect = failure_effect::unknown;
+            return failure;
+        }
+    }
+    catch(...)
+    {
+        state_ = engine_state::poisoned;
+        throw;
+    }
+}
+
+statement_outcome engine::import_file(std::string_view table_name,
+                                      const std::filesystem::path& input_path,
+                                      char delimiter)
+{
+    statement_context context;
+    try
+    {
+        if(state_ != engine_state::ready)
+        {
+            failure_info failure;
+            failure.code = error_code::resource_busy;
+            failure.message = "engine is not ready";
+            failure.effect = state_ == engine_state::closed ? failure_effect::unchanged : failure_effect::unknown;
+            failure.fatal = true;
+            return failure;
+        }
+        try
+        {
+            table_id tid = invalid_table_id;
+            for(const table_info& info : runtime_->catalog.list_tables())
+                if(info.name == table_name)
+                {
+                    tid = info.id;
+                    break;
+                }
+            if(tid == invalid_table_id)
+                throw db_error(error_code::object_not_found,"import target table does not exist");
+            return import_file(import_request{tid,input_path,delimiter});
+        }
+        catch(const db_error& error)
+        {
+            bool fatal = !recoverable_engine_error(error.code());
+            if(fatal)
+                state_ = engine_state::poisoned;
+            failure_info failure;
+            failure.code = error.code();
+            failure.message = error.what();
+            failure.context = error.context();
+            failure.effect = fatal ? failure_effect::unknown : failure_effect::unchanged;
+            failure.fatal = fatal;
+            return failure;
+        }
+    }
+    catch(...)
+    {
         state_ = engine_state::poisoned;
         throw;
     }

@@ -220,14 +220,21 @@ int main(int argc, char* argv[])
             }
             return 0;
         }
-        if (!options.import_file.empty())
+        if (!options.import_file.empty() && options.database.empty())
         {
-            std::cerr << "mydb: file import is not implemented\n";
+            std::cerr << "mydb: --file/--table import requires --database\n";
             return 1;
         }
 
         db::engine_options engine_opts;
         engine_opts.data_root = options.data_directory;
+        engine_opts.buffer_frames = 4096;
+        engine_opts.result_buffer.memory_limit_bytes = 8 * 1024 * 1024;
+        engine_opts.result_buffer.disk_limit_bytes = 128 * 1024 * 1024;
+        engine_opts.result_buffer.temp_directory = std::filesystem::path(options.data_directory) / ".idbs_tmp";
+        engine_opts.rid_buffer.memory_limit_bytes = 8 * 1024 * 1024;
+        engine_opts.rid_buffer.disk_limit_bytes = 128 * 1024 * 1024;
+        engine_opts.rid_buffer.temp_directory = std::filesystem::path(options.data_directory) / ".idbs_tmp";
 
         if (options.initialize)
         {
@@ -254,6 +261,36 @@ int main(int argc, char* argv[])
                 }
                 return 1;
             }
+        }
+
+        if (!options.import_file.empty())
+        {
+            int exit_code = 0;
+            try
+            {
+                db::statement_outcome outcome =
+                    db_engine.import_file(options.import_table, options.import_file, ',');
+                if (const auto* failure = std::get_if<db::failure_info>(&outcome))
+                {
+                    log_failure(*failure);
+                    exit_code = 1;
+                }
+            }
+            catch (const std::exception& error)
+            {
+                std::cerr << "mydb: import failed: " << error.what() << '\n';
+                exit_code = 1;
+            }
+            try
+            {
+                db_engine.shutdown();
+            }
+            catch (const std::exception& error)
+            {
+                std::cerr << "mydb: failed to shut down database engine: " << error.what() << '\n';
+                exit_code = 1;
+            }
+            return exit_code;
         }
 
         return run_shell(db_engine, options);

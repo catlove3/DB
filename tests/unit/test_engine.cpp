@@ -180,16 +180,16 @@ void engine_subqueries_and_capabilities()
     CHECK((query(database,"SELECT id FROM items;") == std::vector<row>{{std::int32_t{99}},
         {std::int32_t{2}},{std::int32_t{99}}}));
     CHECK(mutate(database,"DELETE FROM items WHERE id = 99;") == 2);
-    expect_failure(database,"SELECT id FROM items ORDER BY id;",error_code::feature_unsupported);
-    expect_failure(database,"SELECT COUNT(*) FROM items;",error_code::feature_unsupported);
-    expect_failure(database,"SELECT id FROM items GROUP BY id;",error_code::feature_unsupported);
-    expect_failure(database,"SELECT items.id FROM items,allowed;",error_code::feature_unsupported);
-    expect_failure(database,"ALTER TABLE items ADD INDEX (id);",error_code::feature_unsupported);
-    expect_failure(database,"LOAD DATA INFILE 'missing.csv' INTO TABLE items FIELDS TERMINATED BY ',';",error_code::feature_unsupported);
-    expect_failure(database,"CREATE TABLE keyed (id INT, PRIMARY KEY (id));",error_code::feature_unsupported);
-    // Unsupported nested plans are rejected even when the outer input is empty.
+    CHECK((query(database,"SELECT id FROM items ORDER BY id;") == std::vector<row>{{std::int32_t{2}}}));
+    CHECK((query(database,"SELECT COUNT(*) FROM items;") == std::vector<row>{{std::int32_t{1}}}));
+    CHECK((query(database,"SELECT id FROM items GROUP BY id;") == std::vector<row>{{std::int32_t{2}}}));
+    CHECK((query(database,"SELECT items.id FROM items,allowed;").size() == 3));
+    (void)execute(database,"ALTER TABLE items ADD INDEX (id);");
+    (void)execute(database,"CREATE TABLE keyed (id INT, PRIMARY KEY (id));");
+    CHECK(mutate(database,"INSERT INTO keyed VALUES (1),(2);") == 2);
+    expect_failure(database,"INSERT INTO keyed VALUES (1);",error_code::duplicate_key);
     CHECK(mutate(database,"DELETE FROM items;") == 1);
-    expect_failure(database,"SELECT id FROM items WHERE id IN (SELECT id FROM allowed ORDER BY id);",error_code::feature_unsupported);
+    CHECK(query(database,"SELECT id FROM items WHERE id IN (SELECT id FROM allowed ORDER BY id);").empty());
     CHECK(database.state() == engine_state::ready);
     database.shutdown();
 }
@@ -410,6 +410,151 @@ extern "C" int __wrap_close(int fd)
 }
 #endif
 
+void engine_constraints_date_import_and_spill()
+{
+    engine_fixture fixture;
+    // 1. Constraints: composite PK/FK, self-ref FK, UNIQUE, ADD/DROP PK nullable restoration, DATE.
+    {
+        engine database(fixture.options);
+        (void)execute(database,"CREATE DATABASE full;");
+        (void)execute(database,"USE full;");
+        (void)execute(database,"CREATE TABLE dept (id INT, name VARCHAR(16), PRIMARY KEY (id));");
+        (void)execute(database,
+            "CREATE TABLE emp (id INT, dept_id INT, mgr_id INT, email VARCHAR(24), hired DATE, "
+            "PRIMARY KEY (id), "
+            "FOREIGN KEY fk_dept(dept_id) REFERENCES dept(id), "
+            "FOREIGN KEY fk_mgr(mgr_id) REFERENCES emp(id));");
+        (void)execute(database,"ALTER TABLE emp ADD UNIQUE uq_email(email);");
+
+        CHECK(mutate(database,"INSERT INTO dept VALUES (1,'eng'),(2,'ops');") == 2);
+        // Self-referencing row referencing itself on insert succeeds!
+        CHECK(mutate(database,"INSERT INTO emp VALUES (10,1,10,'a@x','2020-02-29');") == 1);
+        CHECK(mutate(database,"INSERT INTO emp VALUES (11,1,10,'b@x','2023-02-28');") == 1);
+        CHECK(mutate(database,"INSERT INTO emp VALUES (12,NULL,NULL,NULL,'2000-02-29');") == 1);
+        // Duplicate NULL in UNIQUE index is allowed under skip_nulls.
+        CHECK(mutate(database,"INSERT INTO emp VALUES (13,NULL,NULL,NULL,'2400-02-29');") == 1);
+
+        // Invalid dates & constraints rejected without mutating rows.
+        expect_failure(database,"INSERT INTO emp VALUES (14,1,NULL,'c@x','2023-02-29');",error_code::value_out_of_range);
+        expect_failure(database,"INSERT INTO emp VALUES (14,1,NULL,'c@x','2100-02-29');",error_code::value_out_of_range);
+        expect_failure(database,"INSERT INTO emp VALUES (10,1,NULL,'c@x','2020-01-01');",error_code::duplicate_key);
+        expect_failure(database,"INSERT INTO emp VALUES (14,1,NULL,'a@x','2020-01-01');",error_code::duplicate_key);
+        expect_failure(database,"INSERT INTO emp VALUES (14,99,NULL,'c@x','2020-01-01');",error_code::foreign_key_violation);
+        expect_failure(database,"DELETE FROM emp WHERE id = 10;",error_code::foreign_key_violation);
+        expect_failure(database,"DELETE FROM dept WHERE id = 1;",error_code::foreign_key_violation);
+
+        // Date range queries.
+        CHECK((query(database,"SELECT id FROM emp WHERE hired > '2020-02-29' ORDER BY id;") ==
+            std::vector<row>{{std::int32_t{11}},{std::int32_t{13}}}));
+
+        // DROP PRIMARY KEY restores declared nullable=true on a table without FKs.
+        (void)execute(database,"CREATE TABLE flex (id INT, v INT);");
+        (void)execute(database,"ALTER TABLE flex ADD PRIMARY KEY (id);");
+        expect_failure(database,"INSERT INTO flex VALUES (NULL,1);",error_code::not_null_violation);
+        (void)execute(database,"ALTER TABLE flex DROP PRIMARY KEY;");
+        CHECK(mutate(database,"INSERT INTO flex VALUES (NULL,1);") == 1);
+
+        // Import service: \N, empty string, partial failure on line 3 preserves completed_rows=2.
+        std::filesystem::path csv_path = fixture.path / "load.csv";
+        {
+            std::ofstream out(csv_path,std::ios::binary);
+            out << "100,ok\n101,\n100,dup\n";
+        }
+        (void)execute(database,"CREATE TABLE imp (id INT, note VARCHAR(16), PRIMARY KEY (id));");
+        failure_info partial = expect_failure(
+            database,
+            "LOAD DATA INFILE '" + csv_path.string() + "' INTO TABLE imp FIELDS TERMINATED BY ',';",
+            error_code::duplicate_key);
+        CHECK(partial.effect == failure_effect::completed_prefix);
+        CHECK(partial.completed_rows == 2);
+        CHECK(partial.input_line == 3);
+        CHECK((query(database,"SELECT id, note FROM imp ORDER BY id;") ==
+            std::vector<row>{{std::int32_t{100},std::string("ok")},{std::int32_t{101},std::string("")}}));
+        database.shutdown();
+    }
+
+    // 2. Differential testing: unoptimized baseline vs full optimizer on joins, aggregates, sort, subqueries.
+    auto run_suite = [&](bool optimized) -> std::vector<std::vector<row>>
+    {
+        engine_fixture local;
+        local.options.optimization.enable_predicate_pushdown = optimized;
+        local.options.optimization.enable_column_pruning = optimized;
+        local.options.optimization.enable_index_scan = optimized;
+        local.options.optimization.enable_index_join = optimized;
+        local.options.optimization.enable_join_reordering = optimized;
+        engine db(local.options);
+        (void)execute(db,"CREATE DATABASE diffdb;");
+        (void)execute(db,"USE diffdb;");
+        (void)execute(db,"CREATE TABLE r (id INT, name VARCHAR(16), PRIMARY KEY (id));");
+        (void)execute(db,"CREATE TABLE n (id INT, rid INT, val INT, PRIMARY KEY (id), FOREIGN KEY (rid) REFERENCES r(id));");
+        (void)execute(db,"CREATE TABLE s (id INT, nid INT, bal FLOAT, PRIMARY KEY (id), FOREIGN KEY (nid) REFERENCES n(id));");
+        CHECK(mutate(db,"INSERT INTO r VALUES (1,'ASIA'),(2,'EUROPE'),(3,'AFRICA');") == 3);
+        CHECK(mutate(db,"INSERT INTO n VALUES (10,1,5),(11,1,15),(12,2,25),(13,3,NULL);") == 4);
+        CHECK(mutate(db,"INSERT INTO s VALUES (100,10,10.5),(101,10,20.5),(102,11,5.0),(103,12,100.0);") == 4);
+
+        std::vector<std::vector<row>> out;
+        out.push_back(query(db,
+            "SELECT s.id, r.name FROM s, n, r "
+            "WHERE s.nid = n.id AND n.rid = r.id AND r.name = 'ASIA' AND s.bal > 6.0 ORDER BY s.id;"));
+        out.push_back(query(db,
+            "SELECT r.name, COUNT(*) FROM n, r WHERE r.id = n.rid GROUP BY n.rid ORDER BY r.name;"));
+        out.push_back(query(db,
+            "SELECT COUNT(*), SUM(val), AVG(val), MIN(val), MAX(val) FROM n;"));
+        out.push_back(query(db,
+            "SELECT id, val FROM n ORDER BY val ASC;"));
+        out.push_back(query(db,
+            "SELECT id, val FROM n ORDER BY val DESC;"));
+        out.push_back(query(db,
+            "SELECT id FROM s WHERE nid IN (SELECT id FROM n WHERE rid = (SELECT id FROM r WHERE name = 'ASIA')) ORDER BY id;"));
+        db.shutdown();
+        return out;
+    };
+    const auto baseline_out = run_suite(false);
+    const auto optimized_out = run_suite(true);
+    CHECK(baseline_out == optimized_out);
+    CHECK(baseline_out[0].size() == 2);
+    CHECK(baseline_out[1].size() == 3);
+
+    // 3. Disk-spilling result_spool, rid_spool (cross-run dedup & merge), and external sort.
+    {
+        std::filesystem::path tmp = fixture.path / "spool_tmp";
+        spool_options r_opts(256, 64 * 1024, tmp);
+        result_schema schema{{"id",data_type::INT,false},{"txt",data_type::VARCHAR,true}};
+        result_spool rsp(schema,r_opts);
+        for(std::int32_t i = 0;i < 50;++i)
+            rsp.append({i,std::string(20,'a')});
+        rsp.seal();
+        std::int32_t seen = 0;
+        while(std::optional<row> item = rsp.next())
+        {
+            CHECK(std::get<std::int32_t>((*item)[0]) == seen);
+            ++seen;
+        }
+        CHECK(seen == 50);
+        rsp.finalize();
+
+        spool_options id_opts(3 * sizeof(rid), 64 * 1024, tmp);
+        rid_spool idsp(id_opts);
+        for(std::uint32_t pass = 0;pass < 2;++pass)
+            for(std::uint32_t s = 20;s-- > 0;)
+            {
+                rid r;
+                r.pid = first_record_data_page + (s % 4);
+                r.sid = s;
+                idsp.append(r);
+            }
+        idsp.seal_sorted_unique();
+        std::vector<rid> drained;
+        while(std::optional<rid> r = idsp.next())
+            drained.push_back(*r);
+        idsp.finalize();
+        CHECK(drained.size() == 20);
+        for(std::size_t i = 1;i < drained.size();++i)
+            CHECK(drained[i - 1].pid < drained[i].pid ||
+                  (drained[i - 1].pid == drained[i].pid && drained[i - 1].sid < drained[i].sid));
+    }
+}
+
 int main()
 {
     try
@@ -419,6 +564,7 @@ int main()
         engine_budget_failures();
         engine_lock_and_initialization();
         engine_invalid_catalog_and_lock();
+        engine_constraints_date_import_and_spill();
 #ifdef IDBS_ENGINE_FAILURE_TESTS
         engine_write_and_cleanup_failures();
 #endif

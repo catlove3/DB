@@ -283,6 +283,22 @@ public:
     void finalize();
 };
 
+struct import_request
+{
+    table_id table = invalid_table_id;
+    std::filesystem::path input;
+    char delimiter = ',';
+};
+
+class import_service
+{
+private:
+    database_manager& catalog_;
+public:
+    explicit import_service(database_manager& catalog) noexcept;
+
+    [[nodiscard]] std::uint64_t load(const import_request& request, statement_context& ctx);
+};
 
 // ---------- Independent success/failure payloads; no live table borrows ----------
 
@@ -388,6 +404,10 @@ public:
     // CLI -d uses the same name resolution and selection as SQL USE.
     void use_database(std::string_view name);
     [[nodiscard]] statement_outcome execute_sql(std::string_view sql);
+    [[nodiscard]] statement_outcome import_file(const import_request& request);
+    [[nodiscard]] statement_outcome import_file(std::string_view table_name,
+                                                const std::filesystem::path& input_path,
+                                                char delimiter = ',');
     [[nodiscard]] engine_state state() const noexcept;
     void shutdown();
 };

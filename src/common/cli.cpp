@@ -98,8 +98,8 @@ void print_help(std::ostream& output) {
               "      --init              Initialize or reset the data directory and exit\n"
               "      --data_dir PATH     Storage data directory (default: ./data)\n"
               "  -d, --database NAME     Select an existing database on startup\n"
-              "  -f, --file PATH         Import a file (not implemented; requires --table)\n"
-              "  -t, --table NAME        Import target (requires --file)\n\n"
+              "  -f, --file PATH         Import a delimited file into --table (requires --database and --table)\n"
+              "  -t, --table NAME        Import target table (requires --file)\n\n"
               "Type exit on its own line or send EOF to shut down cleanly.\n";
 }
 
