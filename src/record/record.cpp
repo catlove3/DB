@@ -25,6 +25,41 @@ namespace{
     constexpr std::size_t max_record_size = page_size - header_bytes - 1;
     constexpr std::size_t meta_free_head_offset = 16;
     constexpr std::size_t meta_total_records_offset = 24;
+
+    bool is_all_zero(const std::byte* ptr, std::size_t len) noexcept
+    {
+        std::uint64_t acc = 0;
+        while(len >= 8)
+        {
+            std::uint64_t w = 0;
+            std::memcpy(&w, ptr, sizeof(w));
+            acc |= w;
+            ptr += 8;
+            len -= 8;
+        }
+        while(len > 0)
+        {
+            acc |= static_cast<std::uint64_t>(std::to_integer<unsigned char>(*ptr));
+            ++ptr;
+            --len;
+        }
+        return acc == 0;
+    }
+
+    slot_id popcount_bytes(const std::byte* ptr, slot_id len) noexcept
+    {
+        slot_id tot = 0;
+        slot_id i = 0;
+        for(; i + 8 <= len; i += 8)
+        {
+            std::uint64_t w = 0;
+            std::memcpy(&w, ptr + i, sizeof(w));
+            tot += static_cast<slot_id>(__builtin_popcountll(w));
+        }
+        for(; i < len; ++i)
+            tot += static_cast<slot_id>(__builtin_popcount(std::to_integer<unsigned>(ptr[i])));
+        return tot;
+    }
 }
 
 
@@ -173,12 +208,11 @@ void record_page_helper::validate(const page& p,std::uint32_t expected_record_si
             "unknown flag bits in record page"
         );
 
-    for(std::size_t i = reserved_offset;i < header_bytes;++i)
-        if(p[i] != std::byte{0})
-            throw db_error(
-                error_code::invalid_format,
-                "nonzero reserved bytes in record page"
-            );
+    if(!is_all_zero(src + reserved_offset, header_bytes - reserved_offset))
+        throw db_error(
+            error_code::invalid_format,
+            "nonzero reserved bytes in record page"
+        );
 
     const slot_id bitmap_bytes = (num_slots + 7)/8;
     const slot_id used_bits = num_slots % 8;
@@ -189,17 +223,8 @@ void record_page_helper::validate(const page& p,std::uint32_t expected_record_si
             "nonzero unused bitmap bits"
         );
 
-    // Count bits bytewise without recursively validating through record_count().
-    slot_id tot = 0;
-    for(slot_id i = 0;i < bitmap_bytes;++i)
-    {
-        unsigned bits = std::to_integer<unsigned>(p[header_bytes+i]);
-        while(bits != 0)
-        {
-            bits &= bits - 1;
-            ++tot;
-        }
-    }
+    // Count bits wordwise without recursively validating through record_count().
+    const slot_id tot = popcount_bytes(src + header_bytes, bitmap_bytes);
     if(tot != live_count)
         throw db_error(
             error_code::invalid_format,
@@ -271,9 +296,8 @@ slot_id record_page_helper::record_count(const page& p)
 }
 
 
-bool record_page_helper::occupied(const page& p, slot_id slot)
+bool record_page_helper::occupied_validated(const page& p, slot_id slot)
 {
-    check_page(p);
     const slot_id num_slots = read_u32(p.data()+slot_count_offset);
     if(slot >= num_slots)
         throw db_error(
@@ -284,6 +308,12 @@ bool record_page_helper::occupied(const page& p, slot_id slot)
     slot_id byte_offset,bit_offset;
     get_offset_and_resid(slot,byte_offset,bit_offset);
     return (std::to_integer<unsigned>(p[byte_offset]) & (1u << bit_offset)) != 0;
+}
+
+bool record_page_helper::occupied(const page& p, slot_id slot)
+{
+    check_page(p);
+    return occupied_validated(p, slot);
 }
 
 
@@ -312,9 +342,8 @@ std::optional<slot_id> record_page_helper::first_free(const page& p)
 }
 
 
-record_bytes record_page_helper::read(const page& p, slot_id slot)
+record_bytes record_page_helper::read_validated(const page& p, slot_id slot)
 {
-    check_page(p);
     assess(p,slot,true);
     const slot_id record_size = read_u32(p.data()+record_size_offset);
     const std::size_t offset = get_record_offset(p,slot);
@@ -324,10 +353,15 @@ record_bytes record_page_helper::read(const page& p, slot_id slot)
     return result;
 }
 
-
-std::optional<slot_id> record_page_helper::insert(page& p,const record_bytes& bytes)
+record_bytes record_page_helper::read(const page& p, slot_id slot)
 {
     check_page(p);
+    return read_validated(p, slot);
+}
+
+
+std::optional<slot_id> record_page_helper::insert_validated(page& p,const record_bytes& bytes)
+{
     const slot_id record_size = read_u32(p.data()+record_size_offset);
     if(bytes.size() != record_size)
         throw db_error(
@@ -351,10 +385,15 @@ std::optional<slot_id> record_page_helper::insert(page& p,const record_bytes& by
     return idx;
 }
 
-
-void record_page_helper::update(page& p,slot_id slot,const record_bytes& bytes)
+std::optional<slot_id> record_page_helper::insert(page& p,const record_bytes& bytes)
 {
     check_page(p);
+    return insert_validated(p, bytes);
+}
+
+
+void record_page_helper::update_validated(page& p,slot_id slot,const record_bytes& bytes)
+{
     const slot_id record_size = read_u32(p.data()+record_size_offset);
     if(bytes.size() != record_size)
         throw db_error(
@@ -367,10 +406,15 @@ void record_page_helper::update(page& p,slot_id slot,const record_bytes& bytes)
     std::memcpy(p.data()+offset,bytes.data(),record_size);
 }
 
-
-void record_page_helper::erase(page& p, slot_id slot)
+void record_page_helper::update(page& p,slot_id slot,const record_bytes& bytes)
 {
     check_page(p);
+    update_validated(p, slot, bytes);
+}
+
+
+void record_page_helper::erase_validated(page& p, slot_id slot)
+{
     assess(p,slot,true);
     slot_id byte_offset,bit_offset;
     get_offset_and_resid(slot,byte_offset,bit_offset);
@@ -378,6 +422,12 @@ void record_page_helper::erase(page& p, slot_id slot)
 
     p[byte_offset] &= ~static_cast<std::byte>(1u << bit_offset);
     write_u32(p.data()+live_count_offset,orig_live - 1);
+}
+
+void record_page_helper::erase(page& p, slot_id slot)
+{
+    check_page(p);
+    erase_validated(p, slot);
 }
 
 
@@ -494,7 +544,7 @@ void record_file::encode(
 }
 
 
-record_file::meta_data record_file::decode(const page & p)const
+record_file::meta_data record_file::decode(const page & p, bool check_reserved)const
 {
     const std::byte * src = p.data();
     uint32_t rm,v,rs,ns;
@@ -535,12 +585,11 @@ record_file::meta_data record_file::decode(const page & p)const
             "record count exceeds data page capacity"
         );
 
-    for(std::size_t i = reserved_offset;i < p.size();++i)
-        if(p[i] != std::byte{0})
-            throw db_error(
-                error_code::invalid_format,
-                "nonzero reserved bytes in file metadata"
-            );
+    if(check_reserved && !is_all_zero(src + reserved_offset, p.size() - reserved_offset))
+        throw db_error(
+            error_code::invalid_format,
+            "nonzero reserved bytes in file metadata"
+        );
 
     return meta_data(rs,ns,nfp,tr);
 }
@@ -608,7 +657,7 @@ record_file::record_file(
             "uninit file can't be used for constructing a record_file"
         );
     page_guard guard = bpm.fetch_page(fid,record_meta_page);
-    meta_data md = decode(*guard.view());
+    meta_data md = decode(*guard.view(), true);
     record_size_ = md.rs;
     slots_per_page_ = md.ns;
 }
@@ -669,7 +718,7 @@ rid record_file::insert(const record_bytes& bytes)
             );
 
         page & p = *data_guard.get();
-        std::optional<slot_id> slot = record_page_helper::insert(p,bytes);
+        std::optional<slot_id> slot = record_page_helper::insert_validated(p,bytes);
 
         if(slot == std::nullopt)
             throw db_error(
@@ -693,7 +742,7 @@ rid record_file::insert(const record_bytes& bytes)
         page& p = *data_guard.get();
 
         record_page_helper::init(p,record_size_);
-        std::optional<slot_id> slot = record_page_helper::insert(p,bytes);
+        std::optional<slot_id> slot = record_page_helper::insert_validated(p,bytes);
 
         if(!slot)
             throw db_error(
@@ -732,7 +781,7 @@ record_bytes record_file::get(rid id) const
     page_guard data_guard = bpm_.fetch_page(fid_,pid_);
     record_page_helper::validate(*data_guard.view(),record_size_);
 
-    return record_page_helper::read(*data_guard.view(),sid_);
+    return record_page_helper::read_validated(*data_guard.view(),sid_);
 }
 
 
@@ -756,7 +805,7 @@ void record_file::update(rid id, const record_bytes& bytes)
 
     page_guard data_guard = bpm_.fetch_page(fid_,pid_,access_type::write);
     record_page_helper::validate(*data_guard.view(),record_size_);
-    record_page_helper::update(*data_guard.get(),sid_,bytes);
+    record_page_helper::update_validated(*data_guard.get(),sid_,bytes);
 
 }
 
@@ -784,7 +833,7 @@ void record_file::erase(rid id)
     page_guard data_guard = bpm_.fetch_page(fid_,pid_,access_type::write);
     const page & orig_page = *data_guard.view();
     record_page_helper::validate(orig_page,record_size_);
-    if(!record_page_helper::occupied(orig_page,sid_))
+    if(!record_page_helper::occupied_validated(orig_page,sid_))
         throw db_error(
             error_code::record_not_found,
             "record slot is empty"
@@ -808,7 +857,7 @@ void record_file::erase(rid id)
 
     // Both pages are pinned and all rejection checks precede the lazy removal.
     page & p = *data_guard.get();
-    record_page_helper::erase(p,sid_);
+    record_page_helper::erase_validated(p,sid_);
     if(was_full)
     {
         write_u32(p.data()+flag_offset,1);
@@ -863,22 +912,77 @@ record_scan::record_scan(record_scan&& other) noexcept
     this->file_ = other.file_;
     this->next_page_ = other.next_page_;
     this->next_slot_ = other.next_slot_;
+    this->buffered_page_ = other.buffered_page_;
+    this->buffered_slots_ = std::move(other.buffered_slots_);
+    this->buffered_bytes_ = std::move(other.buffered_bytes_);
+    this->buffered_pos_ = other.buffered_pos_;
     this->state_ = other.state_;
 
     other.file_ = nullptr;
     other.next_page_ = first_record_data_page;
     other.next_slot_ = 0;
+    other.buffered_page_ = invalid_page_id;
+    other.buffered_pos_ = 0;
     other.state_ = scan_state::moved;
 }
 
 
+bool record_scan::refill_page()
+{
+    buffered_slots_.clear();
+    buffered_bytes_.clear();
+    buffered_pos_ = 0;
+    buffered_page_ = invalid_page_id;
+
+    const std::size_t rec_size = file_->record_size_;
+    const slot_id num_slots = file_->slots_per_page_;
+    const std::size_t bitmap_bytes = (static_cast<std::size_t>(num_slots) + 7u) / 8u;
+    const std::size_t payload_base = header_bytes + bitmap_bytes;
+
+    while(next_page_ < end_page_)
+    {
+        const page_id pid = next_page_;
+        page_guard guard = file_->bpm_.fetch_page(file_->fid_,pid);
+        const page & p = *guard.view();
+        record_page_helper::validate(p,file_->record_size_);
+
+        const slot_id live_count = read_u32(p.data() + live_count_offset);
+        ++next_page_;
+        next_slot_ = 0;
+        if(live_count == 0)
+            continue;
+
+        buffered_page_ = pid;
+        buffered_slots_.reserve(live_count);
+        buffered_bytes_.resize(static_cast<std::size_t>(live_count) * rec_size);
+        std::size_t out_idx = 0;
+        for(std::size_t b = 0;b < bitmap_bytes;++b)
+        {
+            unsigned bits = std::to_integer<unsigned>(p[header_bytes + b]);
+            while(bits != 0)
+            {
+                const unsigned bit = static_cast<unsigned>(__builtin_ctz(bits));
+                bits &= bits - 1u;
+                const slot_id slot = static_cast<slot_id>(b * 8u + bit);
+                buffered_slots_.push_back(slot);
+                std::memcpy(buffered_bytes_.data() + out_idx * rec_size,
+                            p.data() + payload_base + static_cast<std::size_t>(slot) * rec_size,
+                            rec_size);
+                ++out_idx;
+            }
+        }
+        return true;
+    }
+
+    state_ = scan_state::exhausted;
+    return false;
+}
 
 
-
-std::optional<scan_item> record_scan::next()
+bool record_scan::next_raw(rid& id_out, const std::byte*& data_out)
 {
     if(state_ == scan_state::exhausted)
-        return std::nullopt;
+        return false;
 
     if(state_ != scan_state::active)
         throw db_error(
@@ -888,43 +992,35 @@ std::optional<scan_item> record_scan::next()
 
     try
     {
-        while(next_page_ < end_page_)
+        if(buffered_pos_ >= buffered_slots_.size())
         {
-            page_guard guard = file_->bpm_.fetch_page(file_->fid_,next_page_);
-            const page & p = *guard.view();
-            record_page_helper::validate(p,file_->record_size_);
-
-            while(next_slot_ < file_->slots_per_page_)
-            {
-                const slot_id slot = next_slot_;
-                uint8_t bytes = (uint8_t)p[header_bytes + slot / 8];
-                uint8_t residual = slot % 8;
-                if((bytes & (1 << residual)) == 0)
-                {
-                    ++next_slot_;
-                    continue;
-                }
-                scan_item item;
-                item.id.pid = next_page_;
-                item.id.sid = next_slot_;
-                item.bytes = record_page_helper::read(p,slot);
-
-                ++next_slot_;
-                return item;
-            }
-
-            ++next_page_;
-            next_slot_ = 0;
-
+            if(!refill_page())
+                return false;
         }
-        state_ = scan_state::exhausted;
-        return std::nullopt;
+        const std::size_t idx = buffered_pos_++;
+        id_out.pid = buffered_page_;
+        id_out.sid = buffered_slots_[idx];
+        data_out = buffered_bytes_.data() + idx * static_cast<std::size_t>(file_->record_size_);
+        return true;
     }
     catch(...)
     {
         state_ = scan_state::failed;
         throw;
     }
+}
+
+
+std::optional<scan_item> record_scan::next()
+{
+    rid id_val;
+    const std::byte* ptr = nullptr;
+    if(!next_raw(id_val,ptr))
+        return std::nullopt;
+    scan_item item;
+    item.id = id_val;
+    item.bytes.assign(ptr,ptr + file_->record_size_);
+    return item;
 }
 
 
@@ -1159,9 +1255,9 @@ record_bytes row_codec::encode(const row& values) const
 
 
 
-row row_codec::decode(const record_bytes& bytes) const
+void row_codec::validate_raw_header(const std::byte* data, std::size_t len) const
 {
-    if(bytes.size() != record_size_)
+    if(len != record_size_)
         throw db_error(
             error_code::invalid_format,
             "mismatch of expected format of row and what passed in"
@@ -1169,112 +1265,118 @@ row row_codec::decode(const record_bytes& bytes) const
     const std::size_t bitmap_bytes = (columns_.size()+7) / 8;
     const std::size_t used_bits = columns_.size() % 8;
     if(used_bits != 0 &&
-        (std::to_integer<unsigned>(bytes[bitmap_bytes-1]) >> used_bits) != 0)
+        (std::to_integer<unsigned>(data[bitmap_bytes-1]) >> used_bits) != 0)
         throw db_error(
             error_code::invalid_format,
             "nonzero unused null bitmap bits"
         );
+}
 
-    row ret(columns_.size());
+value row_codec::decode_column_raw(const std::byte* data, std::size_t len, std::size_t i) const
+{
+    if(len != record_size_ || i >= columns_.size())
+        throw db_error(
+            error_code::invalid_format,
+            "invalid row buffer or column index"
+        );
 
-
-    for(std::size_t i = 0;i < columns_.size();++i)
+    const db::column_spec & col = columns_[i];
+    const std::size_t byte = i / 8;
+    const std::size_t resid = i % 8;
+    const std::byte mask = (data[byte] & static_cast<std::byte>(1u << resid));
+    if(mask != std::byte{0})
     {
-        const db::column_spec & col = columns_[i];
-        data_type type = col.type;
-        std::uint64_t byte = i / 8;
-        std::uint64_t resid = i % 8;
-        std::byte mask = (bytes[byte] & (std::byte)(1 << resid));
-        if(mask != (std::byte)(0))
-        {
-            if(!col.nullable)
-                throw db_error(
-                    error_code::invalid_format,
-                    "null found in a non-nullable column"
-                );
-            const std::size_t end = i + 1 < columns_.size() ? offsets_[i+1] : record_size_;
-            for(std::size_t j = offsets_[i];j < end;++j)
-                if(bytes[j] != std::byte{0})
-                    throw db_error(
-                        error_code::invalid_format,
-                        "nonzero payload in a null column"
-                    );
-            ret[i] = std::monostate{};
-            continue;
-        }
+        if(!col.nullable)
+            throw db_error(
+                error_code::invalid_format,
+                "null found in a non-nullable column"
+            );
+        const std::size_t end = i + 1 < columns_.size() ? offsets_[i+1] : record_size_;
+        if(!is_all_zero(data + offsets_[i], end - offsets_[i]))
+            throw db_error(
+                error_code::invalid_format,
+                "nonzero payload in a null column"
+            );
+        return std::monostate{};
+    }
 
-        switch(type)
-        {
-        case data_type::INT:
-        {
-            uint32_t bits = read_u32(bytes.data() + offsets_[i]);
-            std::int64_t num = bits <= 0x7fffffffu
-                ? static_cast<std::int64_t>(bits)
-                : static_cast<std::int64_t>(bits) - (std::int64_t{1} << 32);
-            ret[i] = static_cast<std::int32_t>(num);
-        };break;
-        case data_type::DATE:
-        {
-            uint32_t bits = read_u32(bytes.data() + offsets_[i]);
-            if(bits > 0x7fffffffu)
-                throw db_error(
-                    error_code::invalid_format,
-                    "invalid date value in stored record"
-                );
-            date_value d{static_cast<std::int32_t>(bits)};
-            if(!is_valid_date(d))
-                throw db_error(
-                    error_code::invalid_format,
-                    "invalid date value in stored record"
-                );
-            ret[i] = d;
-        };break;
-        case data_type::FLOAT:
-        {
-            uint64_t bits = read_u64(bytes.data() + offsets_[i]);
-            double num = 0;
-            std::memcpy(&num,&bits,sizeof(num));
-            if(!std::isfinite(num))
-                throw db_error(
-                    error_code::invalid_format,
-                    "non-finite float in stored record"
-                );
-            ret[i] = num;
-        };break;
-        case data_type::VARCHAR:
-        {
-            uint16_t lower,upper;
-            lower = uint16_t(bytes[offsets_[i]]);
-            upper = uint16_t(bytes[offsets_[i] + 1]) << 8;
-            uint16_t len = lower | upper;
-            if(len > col.max_length)
-                throw db_error(
-                    error_code::invalid_format,
-                    "stored string exceeds column maximum length"
-                );
-            for(std::size_t j = len;j < col.max_length;++j)
-                if(bytes[offsets_[i]+2+j] != std::byte{0})
-                    throw db_error(
-                        error_code::invalid_format,
-                        "nonzero varchar padding in stored record"
-                    );
-            std::string text;
-            text.resize(len);
-            if(len != 0)
-                std::memcpy(text.data(),bytes.data()+offsets_[i]+2,len);
-            ret[i] = std::move(text);
-
-        };break;
-        default: throw db_error(
+    switch(col.type)
+    {
+    case data_type::INT:
+    {
+        const uint32_t bits = read_u32(data + offsets_[i]);
+        return static_cast<std::int32_t>(bits);
+    }
+    case data_type::DATE:
+    {
+        const uint32_t bits = read_u32(data + offsets_[i]);
+        if(bits > 0x7fffffffu)
+            throw db_error(
+                error_code::invalid_format,
+                "invalid date value in stored record"
+            );
+        const date_value d{static_cast<std::int32_t>(bits)};
+        if(!is_valid_date(d))
+            throw db_error(
+                error_code::invalid_format,
+                "invalid date value in stored record"
+            );
+        return d;
+    }
+    case data_type::FLOAT:
+    {
+        const uint64_t bits = read_u64(data + offsets_[i]);
+        double num = 0;
+        std::memcpy(&num,&bits,sizeof(num));
+        if(!std::isfinite(num))
+            throw db_error(
+                error_code::invalid_format,
+                "non-finite float in stored record"
+            );
+        return num;
+    }
+    case data_type::VARCHAR:
+    {
+        const std::byte* ptr = data + offsets_[i];
+        const uint16_t slen = static_cast<uint16_t>(
+            static_cast<uint16_t>(ptr[0]) | (static_cast<uint16_t>(ptr[1]) << 8));
+        if(slen > col.max_length)
+            throw db_error(
+                error_code::invalid_format,
+                "stored string exceeds column maximum length"
+            );
+        if(!is_all_zero(ptr + 2 + slen, col.max_length - slen))
+            throw db_error(
+                error_code::invalid_format,
+                "nonzero varchar padding in stored record"
+            );
+        std::string text;
+        text.resize(slen);
+        if(slen != 0)
+            std::memcpy(text.data(), ptr + 2, slen);
+        return text;
+    }
+    default:
+        throw db_error(
             error_code::internal_error,
             "unexpected type occured while decoding"
         );
-        }
-
     }
+}
 
+row row_codec::decode_raw(const std::byte* data, std::size_t len) const
+{
+    validate_raw_header(data, len);
 
+    row ret(columns_.size());
+    for(std::size_t i = 0;i < columns_.size();++i)
+        ret[i] = decode_column_raw(data, len, i);
     return ret;
+}
+
+row row_codec::decode(const record_bytes& bytes) const
+{
+    return decode_raw(bytes.data(), bytes.size());
 }
 
 

@@ -8,14 +8,24 @@ namespace db
 class file_manager;
 class buffer_pool_manager;
 
+class record_file;
+class record_scan;
+
 class record_page_helper
 {
 private:
+    friend class record_file;
+    friend class record_scan;
     static void check_page(const page & p);
     static void assess(const page & p,slot_id id,bool should_exist);
     static void get_offset_and_resid(slot_id slot,slot_id & byte_offset,slot_id& bit_offset) noexcept;
     static std::size_t get_record_offset(const page & p,slot_id slot) noexcept;
     static std::optional<slot_id> find_free(const page & p) noexcept;
+    static bool occupied_validated(const page& p, slot_id slot);
+    static record_bytes read_validated(const page& p, slot_id slot);
+    static std::optional<slot_id> insert_validated(page& p, const record_bytes& bytes);
+    static void update_validated(page& p, slot_id slot, const record_bytes& bytes);
+    static void erase_validated(page& p, slot_id slot);
 public:
     static void clear(page&p);
     static slot_id capacity(slot_id record_size);
@@ -61,7 +71,8 @@ private:
     ) noexcept;
 
     meta_data decode(
-        const page & p
+        const page & p,
+        bool check_reserved = false
     )const;
 
     meta_data decode()const;
@@ -113,12 +124,22 @@ private:
 
     page_id end_page_ = first_record_data_page;
 
+    page_id buffered_page_ = invalid_page_id;
+    std::vector<slot_id> buffered_slots_;
+    std::vector<std::byte> buffered_bytes_;
+    std::size_t buffered_pos_ = 0;
+
     scan_state state_ = scan_state::active;
+
+    bool refill_page();
 
 public:
     explicit record_scan(const record_file& file);
 
     std::optional<scan_item> next();
+    // Zero-copy advance: data_out points into the scan's internal page buffer
+    // (valid until the next call to next()/next_raw() or scan destruction).
+    bool next_raw(rid& id_out, const std::byte*& data_out);
 
     record_scan(const record_scan&) = delete;
     record_scan& operator=(const record_scan&) = delete;
@@ -150,5 +171,8 @@ public:
     record_bytes encode(const row& values) const;
 
     row decode(const record_bytes& bytes) const;
+    row decode_raw(const std::byte* data, std::size_t len) const;
+    void validate_raw_header(const std::byte* data, std::size_t len) const;
+    value decode_column_raw(const std::byte* data, std::size_t len, std::size_t col_idx) const;
 };
 };
