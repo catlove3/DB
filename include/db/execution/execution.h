@@ -190,6 +190,16 @@ public:
 struct spool_options
 {
     std::size_t memory_limit_bytes = 8 * 1024 * 1024;
+    // 0 keeps staging strictly in memory; nonzero permits bounded disk spill.
+    std::size_t disk_limit_bytes = 0;
+    std::filesystem::path temp_directory;
+
+    spool_options(std::size_t mem = 8 * 1024 * 1024,
+                  std::size_t disk = 0,
+                  std::filesystem::path dir = {})
+        : memory_limit_bytes(mem),
+          disk_limit_bytes(disk),
+          temp_directory(std::move(dir)) {}
 };
 
 class result_spool
@@ -205,12 +215,15 @@ private:
         moved
     };
 
+    struct spill_state;
+
     result_schema columns_;
     spool_options options_;
     std::vector<row> rows_;
     std::size_t used_bytes_ = 0;
     std::size_t read_position_ = 0;
     spool_state state_ = spool_state::building;
+    std::unique_ptr<spill_state> spill_;
 
     // Charge capacities, including schema and conservative string capacity+1.
     // Row-vector growth also checks the temporary old/new allocation overlap.
@@ -244,10 +257,13 @@ private:
         moved
     };
 
+    struct spill_state;
+
     spool_options options_;
     std::vector<rid> ids_;
     std::size_t read_position_ = 0;
     spool_state state_ = spool_state::building;
+    std::unique_ptr<spill_state> spill_;
 
     void release_storage() noexcept;
 public:
@@ -266,6 +282,7 @@ public:
     [[nodiscard]] std::optional<rid> next();
     void finalize();
 };
+
 
 // ---------- Independent success/failure payloads; no live table borrows ----------
 

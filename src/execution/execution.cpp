@@ -6,10 +6,13 @@
 #include <utility>
 #include <db/storage/buffer_pool.h>
 #include <db/storage/file_manager.h>
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
+#include <fstream>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -2482,10 +2485,188 @@ std::size_t spool_row_bytes(const row& values,std::size_t limit,bool copying)
     return bytes;
 }
 
+std::filesystem::path next_spool_temp_file(const std::filesystem::path& dir,const char* prefix)
+{
+    static std::atomic<std::uint64_t> counter{0};
+    std::filesystem::path base = dir.empty() ? std::filesystem::temp_directory_path() : dir;
+    std::filesystem::create_directories(base);
+    return base / (std::string(prefix) + "_" + std::to_string(++counter) + ".tmp");
+}
+
+std::size_t encoded_row_disk_bytes(const row& values) noexcept
+{
+    std::size_t total = 0;
+    for(const value& v : values)
+    {
+        total += 1; // tag byte
+        if(std::holds_alternative<std::int32_t>(v))
+            total += sizeof(std::int32_t);
+        else if(std::holds_alternative<double>(v))
+            total += sizeof(double);
+        else if(const std::string * s = std::get_if<std::string>(&v))
+            total += sizeof(std::uint32_t) + s->size();
+        else if(std::holds_alternative<date_value>(v))
+            total += sizeof(std::int32_t);
+    }
+    return total;
+}
+
+void spool_write_exact(std::ostream& out,const void* data,std::size_t size,
+                       const std::filesystem::path& path,const char* op)
+{
+    if(size == 0)
+        return;
+    out.write(static_cast<const char*>(data),static_cast<std::streamsize>(size));
+    if(!out)
+    {
+        error_context ctx;
+        ctx.operation = op;
+        ctx.path = path.string();
+        throw db_error(error_code::io_error,"failed writing spool spill file",std::move(ctx));
+    }
+}
+
+bool spool_read_exact(std::istream& in,void* data,std::size_t size,
+                      const std::filesystem::path& path,const char* op,bool allow_eof)
+{
+    if(size == 0)
+        return true;
+    in.read(static_cast<char*>(data),static_cast<std::streamsize>(size));
+    if(in.gcount() == 0 && in.eof() && allow_eof)
+        return false;
+    if(!in || static_cast<std::size_t>(in.gcount()) != size)
+    {
+        error_context ctx;
+        ctx.operation = op;
+        ctx.path = path.string();
+        throw db_error(error_code::io_error,"failed reading spool spill file",std::move(ctx));
+    }
+    return true;
+}
+
+void spool_write_row(std::ostream& out,const row& values,const std::filesystem::path& path)
+{
+    for(const value& v : values)
+    {
+        std::uint8_t tag = static_cast<std::uint8_t>(v.index());
+        spool_write_exact(out,&tag,1,path,"result_spool.write");
+        switch(tag)
+        {
+            case 0: break;
+            case 1:
+            {
+                std::int32_t x = std::get<std::int32_t>(v);
+                spool_write_exact(out,&x,sizeof(x),path,"result_spool.write");
+                break;
+            }
+            case 2:
+            {
+                double x = std::get<double>(v);
+                spool_write_exact(out,&x,sizeof(x),path,"result_spool.write");
+                break;
+            }
+            case 3:
+            {
+                const std::string& s = std::get<std::string>(v);
+                std::uint32_t len = static_cast<std::uint32_t>(s.size());
+                spool_write_exact(out,&len,sizeof(len),path,"result_spool.write");
+                spool_write_exact(out,s.data(),len,path,"result_spool.write");
+                break;
+            }
+            case 4:
+            {
+                std::int32_t x = std::get<date_value>(v).encoded;
+                spool_write_exact(out,&x,sizeof(x),path,"result_spool.write");
+                break;
+            }
+            default:
+                throw db_error(error_code::internal_error,"invalid value tag in result spool");
+        }
+    }
+}
+
+bool spool_read_row(std::istream& in,std::size_t col_count,row& out_row,const std::filesystem::path& path)
+{
+    out_row.resize(col_count);
+    for(std::size_t i = 0;i < col_count;++i)
+    {
+        std::uint8_t tag = 0;
+        if(!spool_read_exact(in,&tag,1,path,"result_spool.read",i == 0))
+            return false;
+        switch(tag)
+        {
+            case 0:
+                out_row[i] = std::monostate{};
+                break;
+            case 1:
+            {
+                std::int32_t x = 0;
+                spool_read_exact(in,&x,sizeof(x),path,"result_spool.read",false);
+                out_row[i] = x;
+                break;
+            }
+            case 2:
+            {
+                double x = 0.0;
+                spool_read_exact(in,&x,sizeof(x),path,"result_spool.read",false);
+                out_row[i] = x;
+                break;
+            }
+            case 3:
+            {
+                std::uint32_t len = 0;
+                spool_read_exact(in,&len,sizeof(len),path,"result_spool.read",false);
+                std::string s(len,'\0');
+                if(len > 0)
+                    spool_read_exact(in,s.data(),len,path,"result_spool.read",false);
+                out_row[i] = std::move(s);
+                break;
+            }
+            case 4:
+            {
+                std::int32_t x = 0;
+                spool_read_exact(in,&x,sizeof(x),path,"result_spool.read",false);
+                out_row[i] = date_value{x};
+                break;
+            }
+            default:
+                throw db_error(error_code::invalid_format,"corrupt value tag in result spool spill file");
+        }
+    }
+    return true;
+}
+
 } // namespace
 
+struct result_spool::spill_state
+{
+    std::filesystem::path path;
+    std::ofstream writer;
+    std::ifstream reader;
+    std::size_t disk_bytes = 0;
+    std::uint64_t row_count = 0;
+    std::uint64_t read_count = 0;
+
+    void cleanup_best_effort() noexcept
+    {
+        try { writer.close(); } catch(...) {}
+        try { reader.close(); } catch(...) {}
+        if(!path.empty())
+        {
+            std::error_code ec;
+            std::filesystem::remove(path,ec);
+            path.clear();
+        }
+    }
+
+    ~spill_state() noexcept
+    {
+        cleanup_best_effort();
+    }
+};
+
 result_spool::result_spool(result_schema columns, spool_options options)
-    : columns_(std::move(columns)),options_(options)
+    : columns_(std::move(columns)),options_(std::move(options))
 {
     add_spool_bytes(used_bytes_,columns_.capacity(),sizeof(result_column),options_.memory_limit_bytes);
     for(const result_column& column : columns_)
@@ -2498,15 +2679,19 @@ result_spool::result_spool(result_schema columns, spool_options options)
     }
 }
 
-result_spool::~result_spool() noexcept = default;
+result_spool::~result_spool() noexcept
+{
+    release_storage();
+}
 
 result_spool::result_spool(result_spool&& other) noexcept
     : columns_(std::move(other.columns_)),
-      options_(other.options_),
+      options_(std::move(other.options_)),
       rows_(std::move(other.rows_)),
       used_bytes_(other.used_bytes_),
       read_position_(other.read_position_),
-      state_(other.state_)
+      state_(other.state_),
+      spill_(std::move(other.spill_))
 {
     other.used_bytes_ = 0;
     other.read_position_ = 0;
@@ -2547,29 +2732,97 @@ void result_spool::append(const row& values)
                     throw db_error(error_code::internal_error,"non-finite result value");
         }
 
+        auto spill_append = [&](const row& r)
+        {
+            if(!spill_)
+            {
+                spill_ = std::make_unique<spill_state>();
+                spill_->path = next_spool_temp_file(options_.temp_directory,"idbs_result_spool");
+                spill_->writer.open(spill_->path,std::ios::binary | std::ios::trunc);
+                if(!spill_->writer)
+                {
+                    error_context ctx;
+                    ctx.operation = "result_spool.open";
+                    ctx.path = spill_->path.string();
+                    throw db_error(error_code::io_error,"failed opening result spool spill file",std::move(ctx));
+                }
+                for(const row& buffered : rows_)
+                {
+                    std::size_t nb = encoded_row_disk_bytes(buffered);
+                    if(nb > options_.disk_limit_bytes || spill_->disk_bytes > options_.disk_limit_bytes - nb)
+                        throw db_error(error_code::resource_limit,"result spool disk limit exceeded");
+                    spool_write_row(spill_->writer,buffered,spill_->path);
+                    spill_->disk_bytes += nb;
+                    ++spill_->row_count;
+                }
+                std::vector<row>{}.swap(rows_);
+            }
+            std::size_t nb = encoded_row_disk_bytes(r);
+            if(nb > options_.disk_limit_bytes || spill_->disk_bytes > options_.disk_limit_bytes - nb)
+                throw db_error(error_code::resource_limit,"result spool disk limit exceeded");
+            spool_write_row(spill_->writer,r,spill_->path);
+            spill_->disk_bytes += nb;
+            ++spill_->row_count;
+        };
+
+        if(spill_)
+        {
+            spill_append(values);
+            return;
+        }
+
         std::size_t limit = options_.memory_limit_bytes;
-        std::size_t peak = used_bytes_;
-        add_spool_bytes(peak,spool_row_bytes(values,limit,true),1,limit);
-        if(rows_.size() == rows_.max_size())
-            throw db_error(error_code::resource_limit,"result spool row count exhausted");
-        if(rows_.size() == rows_.capacity())
-            add_spool_bytes(peak,rows_.size() + 1,sizeof(row),limit);
+        bool fits_memory = true;
+        try
+        {
+            std::size_t peak = used_bytes_;
+            add_spool_bytes(peak,spool_row_bytes(values,limit,true),1,limit);
+            if(rows_.size() == rows_.max_size())
+                throw db_error(error_code::resource_limit,"result spool row count exhausted");
+            if(rows_.size() == rows_.capacity())
+                add_spool_bytes(peak,rows_.size() + 1,sizeof(row),limit);
+        }
+        catch(const db_error& err)
+        {
+            if(err.code() == error_code::resource_limit && options_.disk_limit_bytes > 0)
+                fits_memory = false;
+            else
+                throw;
+        }
+
+        if(!fits_memory)
+        {
+            spill_append(values);
+            return;
+        }
 
         row owned(values);
-        std::size_t bytes = spool_row_bytes(owned,limit,false);
-        peak = used_bytes_;
-        add_spool_bytes(peak,bytes,1,limit);
+        std::size_t bytes = 0;
         std::size_t old_capacity = rows_.capacity();
-        if(rows_.size() == old_capacity)
+        try
         {
-            std::size_t available = (limit - peak) / sizeof(row);
-            std::size_t capacity = old_capacity > rows_.max_size() / 2 ? rows_.max_size() : old_capacity * 2;
-            capacity = std::min(std::max(capacity,rows_.size() + 1),available);
-            if(capacity <= rows_.size())
-                throw db_error(error_code::resource_limit,"result spool memory limit exceeded");
-            rows_.reserve(capacity);
-            // Check actual capacities too; standard containers may reserve extra.
-            add_spool_bytes(peak,rows_.capacity(),sizeof(row),limit);
+            bytes = spool_row_bytes(owned,limit,false);
+            std::size_t peak = used_bytes_;
+            add_spool_bytes(peak,bytes,1,limit);
+            if(rows_.size() == old_capacity)
+            {
+                std::size_t available = (limit - peak) / sizeof(row);
+                std::size_t capacity = old_capacity > rows_.max_size() / 2 ? rows_.max_size() : old_capacity * 2;
+                capacity = std::min(std::max(capacity,rows_.size() + 1),available);
+                if(capacity <= rows_.size())
+                    throw db_error(error_code::resource_limit,"result spool memory limit exceeded");
+                rows_.reserve(capacity);
+                add_spool_bytes(peak,rows_.capacity(),sizeof(row),limit);
+            }
+        }
+        catch(const db_error& err)
+        {
+            if(err.code() == error_code::resource_limit && options_.disk_limit_bytes > 0)
+            {
+                spill_append(owned);
+                return;
+            }
+            throw;
         }
         rows_.push_back(std::move(owned));
         used_bytes_ += (rows_.capacity() - old_capacity) * sizeof(row) + bytes;
@@ -2586,7 +2839,43 @@ void result_spool::seal()
 {
     if(state_ != spool_state::building)
         throw db_error(error_code::internal_error,"result spool is not building");
-    state_ = spool_state::sealed;
+    try
+    {
+        if(spill_)
+        {
+            spill_->writer.flush();
+            if(!spill_->writer)
+            {
+                error_context ctx;
+                ctx.operation = "result_spool.seal";
+                ctx.path = spill_->path.string();
+                throw db_error(error_code::io_error,"failed flushing result spool spill file",std::move(ctx));
+            }
+            spill_->writer.close();
+            if(spill_->writer.fail())
+            {
+                error_context ctx;
+                ctx.operation = "result_spool.close";
+                ctx.path = spill_->path.string();
+                throw db_error(error_code::io_error,"failed closing result spool spill file",std::move(ctx));
+            }
+            spill_->reader.open(spill_->path,std::ios::binary);
+            if(!spill_->reader)
+            {
+                error_context ctx;
+                ctx.operation = "result_spool.open_read";
+                ctx.path = spill_->path.string();
+                throw db_error(error_code::io_error,"failed opening result spool spill file for read",std::move(ctx));
+            }
+        }
+        state_ = spool_state::sealed;
+    }
+    catch(...)
+    {
+        release_storage();
+        state_ = spool_state::failed;
+        throw;
+    }
 }
 
 std::optional<row> result_spool::next()
@@ -2595,6 +2884,28 @@ std::optional<row> result_spool::next()
         return std::nullopt;
     if(state_ != spool_state::sealed)
         throw db_error(error_code::internal_error,"result spool is not sealed");
+    if(spill_)
+    {
+        if(spill_->read_count >= spill_->row_count)
+        {
+            state_ = spool_state::exhausted;
+            return std::nullopt;
+        }
+        try
+        {
+            row r;
+            if(!spool_read_row(spill_->reader,columns_.size(),r,spill_->path))
+                throw db_error(error_code::invalid_format,"unexpected EOF in result spool spill file");
+            ++spill_->read_count;
+            return r;
+        }
+        catch(...)
+        {
+            release_storage();
+            state_ = spool_state::failed;
+            throw;
+        }
+    }
     if(read_position_ == rows_.size())
     {
         state_ = spool_state::exhausted;
@@ -2609,6 +2920,7 @@ void result_spool::release_storage() noexcept
     result_schema{}.swap(columns_);
     used_bytes_ = 0;
     read_position_ = 0;
+    spill_.reset();
 }
 
 void result_spool::finalize()
@@ -2617,21 +2929,108 @@ void result_spool::finalize()
         throw db_error(error_code::internal_error,"result spool has been moved");
     if(state_ == spool_state::finalized)
         return;
+    std::exception_ptr cleanup_error;
+    if(spill_)
+    {
+        if(spill_->writer.is_open())
+            spill_->writer.close();
+        if(spill_->reader.is_open())
+            spill_->reader.close();
+        if(!spill_->path.empty())
+        {
+            std::error_code ec;
+            std::filesystem::remove(spill_->path,ec);
+            if(ec)
+            {
+                error_context ctx;
+                ctx.operation = "result_spool.finalize";
+                ctx.path = spill_->path.string();
+                ctx.os_error = ec.value();
+                cleanup_error = std::make_exception_ptr(
+                    db_error(error_code::io_error,"failed removing result spool spill file",std::move(ctx)));
+            }
+            else
+            {
+                spill_->path.clear();
+            }
+        }
+    }
     release_storage();
+    if(cleanup_error)
+    {
+        state_ = spool_state::failed;
+        std::rethrow_exception(cleanup_error);
+    }
     state_ = spool_state::finalized;
 }
 
-rid_spool::rid_spool(spool_options options):options_(options)
+struct rid_spool::spill_state
+{
+    struct run_file
+    {
+        std::filesystem::path path;
+        std::ifstream reader;
+        std::optional<rid> head;
+
+        bool advance()
+        {
+            std::uint64_t pid = 0;
+            std::uint32_t sid = 0;
+            if(!spool_read_exact(reader,&pid,sizeof(pid),path,"rid_spool.read",true))
+            {
+                head.reset();
+                return false;
+            }
+            spool_read_exact(reader,&sid,sizeof(sid),path,"rid_spool.read",false);
+            rid r;
+            r.pid = pid;
+            r.sid = sid;
+            head = r;
+            return true;
+        }
+    };
+
+    std::vector<std::unique_ptr<run_file>> runs;
+    std::size_t disk_bytes = 0;
+    std::optional<rid> last_emitted;
+
+    void cleanup_best_effort() noexcept
+    {
+        for(auto& r : runs)
+        {
+            if(!r) continue;
+            try { r->reader.close(); } catch(...) {}
+            if(!r->path.empty())
+            {
+                std::error_code ec;
+                std::filesystem::remove(r->path,ec);
+                r->path.clear();
+            }
+        }
+        runs.clear();
+    }
+
+    ~spill_state() noexcept
+    {
+        cleanup_best_effort();
+    }
+};
+
+rid_spool::rid_spool(spool_options options):options_(std::move(options))
 {
 }
 
-rid_spool::~rid_spool() noexcept = default;
+rid_spool::~rid_spool() noexcept
+{
+    release_storage();
+}
 
 rid_spool::rid_spool(rid_spool&& other) noexcept
-    : options_(other.options_),
+    : options_(std::move(other.options_)),
       ids_(std::move(other.ids_)),
       read_position_(other.read_position_),
-      state_(other.state_)
+      state_(other.state_),
+      spill_(std::move(other.spill_))
 {
     other.read_position_ = 0;
     other.state_ = spool_state::moved;
@@ -2647,18 +3046,93 @@ void rid_spool::append(rid id)
             throw db_error(error_code::invalid_rid,"invalid RID in spool");
         if(ids_.size() == ids_.max_size())
             throw db_error(error_code::resource_limit,"RID spool count exhausted");
+
+        auto flush_rid_run = [&]()
+        {
+            if(ids_.empty())
+                return;
+            std::sort(ids_.begin(),ids_.end(),[](const rid& left,const rid& right) noexcept
+            {
+                return left.pid < right.pid || (left.pid == right.pid && left.sid < right.sid);
+            });
+            ids_.erase(std::unique(ids_.begin(),ids_.end()),ids_.end());
+
+            if(!spill_)
+                spill_ = std::make_unique<spill_state>();
+            constexpr std::size_t rid_disk_bytes = sizeof(std::uint64_t) + sizeof(std::uint32_t);
+            if(ids_.size() > options_.disk_limit_bytes / rid_disk_bytes ||
+               spill_->disk_bytes > options_.disk_limit_bytes - ids_.size() * rid_disk_bytes)
+                throw db_error(error_code::resource_limit,"RID spool disk limit exceeded");
+
+            auto run = std::make_unique<spill_state::run_file>();
+            run->path = next_spool_temp_file(options_.temp_directory,"idbs_rid_run");
+            {
+                std::ofstream out(run->path,std::ios::binary | std::ios::trunc);
+                if(!out)
+                {
+                    error_context ctx;
+                    ctx.operation = "rid_spool.open";
+                    ctx.path = run->path.string();
+                    throw db_error(error_code::io_error,"failed opening RID spill run",std::move(ctx));
+                }
+                for(const rid& item : ids_)
+                {
+                    std::uint64_t pid = item.pid;
+                    std::uint32_t sid = item.sid;
+                    spool_write_exact(out,&pid,sizeof(pid),run->path,"rid_spool.write");
+                    spool_write_exact(out,&sid,sizeof(sid),run->path,"rid_spool.write");
+                }
+                out.flush();
+                if(!out)
+                {
+                    error_context ctx;
+                    ctx.operation = "rid_spool.flush";
+                    ctx.path = run->path.string();
+                    throw db_error(error_code::io_error,"failed flushing RID spill run",std::move(ctx));
+                }
+            }
+            spill_->disk_bytes += ids_.size() * rid_disk_bytes;
+            spill_->runs.push_back(std::move(run));
+            ids_.clear();
+        };
+
         if(ids_.size() == ids_.capacity())
         {
             std::size_t limit = options_.memory_limit_bytes;
-            std::size_t peak = 0;
-            add_spool_bytes(peak,ids_.capacity(),sizeof(rid),limit);
-            std::size_t available = (limit - peak) / sizeof(rid);
-            std::size_t capacity = ids_.capacity() > ids_.max_size() / 2 ? ids_.max_size() : ids_.capacity() * 2;
-            capacity = std::min(std::max(capacity,ids_.size() + 1),available);
-            if(capacity <= ids_.size())
-                throw db_error(error_code::resource_limit,"RID spool memory limit exceeded");
-            ids_.reserve(capacity);
-            add_spool_bytes(peak,ids_.capacity(),sizeof(rid),limit);
+            bool need_spill = false;
+            try
+            {
+                std::size_t peak = 0;
+                add_spool_bytes(peak,ids_.capacity(),sizeof(rid),limit);
+                std::size_t available = (limit - peak) / sizeof(rid);
+                std::size_t capacity = ids_.capacity() > ids_.max_size() / 2 ? ids_.max_size() : ids_.capacity() * 2;
+                capacity = std::min(std::max(capacity,ids_.size() + 1),available);
+                if(capacity <= ids_.size())
+                    throw db_error(error_code::resource_limit,"RID spool memory limit exceeded");
+                ids_.reserve(capacity);
+                add_spool_bytes(peak,ids_.capacity(),sizeof(rid),limit);
+            }
+            catch(const db_error& err)
+            {
+                if(err.code() == error_code::resource_limit && options_.disk_limit_bytes > 0)
+                    need_spill = true;
+                else
+                    throw;
+            }
+            if(need_spill)
+            {
+                if(!ids_.empty())
+                {
+                    flush_rid_run();
+                }
+                else
+                {
+                    // Even a single RID didn't fit in memory_limit_bytes: spill directly.
+                    ids_.push_back(id);
+                    flush_rid_run();
+                    return;
+                }
+            }
         }
         ids_.push_back(id);
     }
@@ -2676,11 +3150,72 @@ void rid_spool::seal_sorted_unique()
         throw db_error(error_code::internal_error,"RID spool is not building");
     try
     {
-        std::sort(ids_.begin(),ids_.end(),[](const rid& left,const rid& right) noexcept
+        if(spill_)
         {
-            return left.pid < right.pid || (left.pid == right.pid && left.sid < right.sid);
-        });
-        ids_.erase(std::unique(ids_.begin(),ids_.end()),ids_.end());
+            if(!ids_.empty())
+            {
+                std::sort(ids_.begin(),ids_.end(),[](const rid& left,const rid& right) noexcept
+                {
+                    return left.pid < right.pid || (left.pid == right.pid && left.sid < right.sid);
+                });
+                ids_.erase(std::unique(ids_.begin(),ids_.end()),ids_.end());
+                constexpr std::size_t rid_disk_bytes = sizeof(std::uint64_t) + sizeof(std::uint32_t);
+                if(ids_.size() > options_.disk_limit_bytes / rid_disk_bytes ||
+                   spill_->disk_bytes > options_.disk_limit_bytes - ids_.size() * rid_disk_bytes)
+                    throw db_error(error_code::resource_limit,"RID spool disk limit exceeded");
+
+                auto run = std::make_unique<spill_state::run_file>();
+                run->path = next_spool_temp_file(options_.temp_directory,"idbs_rid_run");
+                {
+                    std::ofstream out(run->path,std::ios::binary | std::ios::trunc);
+                    if(!out)
+                    {
+                        error_context ctx;
+                        ctx.operation = "rid_spool.open";
+                        ctx.path = run->path.string();
+                        throw db_error(error_code::io_error,"failed opening RID spill run",std::move(ctx));
+                    }
+                    for(const rid& item : ids_)
+                    {
+                        std::uint64_t pid = item.pid;
+                        std::uint32_t sid = item.sid;
+                        spool_write_exact(out,&pid,sizeof(pid),run->path,"rid_spool.write");
+                        spool_write_exact(out,&sid,sizeof(sid),run->path,"rid_spool.write");
+                    }
+                    out.flush();
+                    if(!out)
+                    {
+                        error_context ctx;
+                        ctx.operation = "rid_spool.flush";
+                        ctx.path = run->path.string();
+                        throw db_error(error_code::io_error,"failed flushing RID spill run",std::move(ctx));
+                    }
+                }
+                spill_->disk_bytes += ids_.size() * rid_disk_bytes;
+                spill_->runs.push_back(std::move(run));
+                std::vector<rid>{}.swap(ids_);
+            }
+            for(auto& run : spill_->runs)
+            {
+                run->reader.open(run->path,std::ios::binary);
+                if(!run->reader)
+                {
+                    error_context ctx;
+                    ctx.operation = "rid_spool.open_read";
+                    ctx.path = run->path.string();
+                    throw db_error(error_code::io_error,"failed opening RID spill run for read",std::move(ctx));
+                }
+                run->advance();
+            }
+        }
+        else
+        {
+            std::sort(ids_.begin(),ids_.end(),[](const rid& left,const rid& right) noexcept
+            {
+                return left.pid < right.pid || (left.pid == right.pid && left.sid < right.sid);
+            });
+            ids_.erase(std::unique(ids_.begin(),ids_.end()),ids_.end());
+        }
         state_ = spool_state::sealed;
     }
     catch(...)
@@ -2697,6 +3232,49 @@ std::optional<rid> rid_spool::next()
         return std::nullopt;
     if(state_ != spool_state::sealed)
         throw db_error(error_code::internal_error,"RID spool is not sealed");
+    if(spill_)
+    {
+        try
+        {
+            while(true)
+            {
+                std::size_t best = spill_->runs.size();
+                for(std::size_t i = 0;i < spill_->runs.size();++i)
+                {
+                    if(!spill_->runs[i]->head.has_value())
+                        continue;
+                    if(best == spill_->runs.size())
+                    {
+                        best = i;
+                    }
+                    else
+                    {
+                        const rid& a = *spill_->runs[i]->head;
+                        const rid& b = *spill_->runs[best]->head;
+                        if(a.pid < b.pid || (a.pid == b.pid && a.sid < b.sid))
+                            best = i;
+                    }
+                }
+                if(best == spill_->runs.size())
+                {
+                    state_ = spool_state::exhausted;
+                    return std::nullopt;
+                }
+                rid chosen = *spill_->runs[best]->head;
+                spill_->runs[best]->advance();
+                if(spill_->last_emitted && *spill_->last_emitted == chosen)
+                    continue;
+                spill_->last_emitted = chosen;
+                return chosen;
+            }
+        }
+        catch(...)
+        {
+            release_storage();
+            state_ = spool_state::failed;
+            throw;
+        }
+    }
     if(read_position_ == ids_.size())
     {
         state_ = spool_state::exhausted;
@@ -2709,6 +3287,7 @@ void rid_spool::release_storage() noexcept
 {
     std::vector<rid>{}.swap(ids_);
     read_position_ = 0;
+    spill_.reset();
 }
 
 void rid_spool::finalize()
@@ -2717,12 +3296,42 @@ void rid_spool::finalize()
         throw db_error(error_code::internal_error,"RID spool has been moved");
     if(state_ == spool_state::finalized)
         return;
+    std::exception_ptr cleanup_error;
+    if(spill_)
+    {
+        for(auto& run : spill_->runs)
+        {
+            if(!run) continue;
+            if(run->reader.is_open())
+                run->reader.close();
+            if(!run->path.empty())
+            {
+                std::error_code ec;
+                std::filesystem::remove(run->path,ec);
+                if(ec && !cleanup_error)
+                {
+                    error_context ctx;
+                    ctx.operation = "rid_spool.finalize";
+                    ctx.path = run->path.string();
+                    ctx.os_error = ec.value();
+                    cleanup_error = std::make_exception_ptr(
+                        db_error(error_code::io_error,"failed removing RID spill run",std::move(ctx)));
+                }
+                else if(!ec)
+                {
+                    run->path.clear();
+                }
+            }
+        }
+    }
     release_storage();
+    if(cleanup_error)
+    {
+        state_ = spool_state::failed;
+        std::rethrow_exception(cleanup_error);
+    }
     state_ = spool_state::finalized;
 }
-
-
-
 
 /*
     CLASS : ENGINE
@@ -3168,6 +3777,8 @@ void engine::initialize(const engine_options& options)
         }
         catalog.close();
         buffers.shutdown();
+        std::error_code tmp_ec;
+        std::filesystem::remove_all(root / ".idbs_tmp",tmp_ec);
     }
     close_engine_lock(lock,root);
 }
