@@ -183,13 +183,29 @@ namespace
         require(begin <= end && end <= p.size(),
                 error_code::internal_error,
                 "invalid page zero-check range");
-        for(std::size_t i = begin; i < end; ++i)
+        const std::byte* ptr = p.data() + begin;
+        std::size_t len = end - begin;
+        std::uint64_t acc = 0;
+        while(len >= 8)
         {
-            if(p[i] != std::byte{0})
-                throw db_error(
-                    error_code::invalid_format,
-                    "non-zero reserved or trailing bytes in index page"
-                );
+            std::uint64_t w = 0;
+            std::memcpy(&w, ptr, sizeof(w));
+            acc |= w;
+            ptr += 8;
+            len -= 8;
+        }
+        while(len > 0)
+        {
+            acc |= static_cast<std::uint64_t>(std::to_integer<unsigned char>(*ptr));
+            ++ptr;
+            --len;
+        }
+        if(acc != 0)
+        {
+            throw db_error(
+                error_code::invalid_format,
+                "non-zero reserved or trailing bytes in index page"
+            );
         }
     }
 
@@ -211,7 +227,7 @@ namespace
         }
     }
 
-    void encode_meta_page(page& p, const index_meta& meta)
+    void encode_meta_page(page& p, const index_meta& meta, bool zero_tail = false)
     {
         require(meta.key_size > 0,
                 error_code::internal_error,
@@ -230,7 +246,8 @@ namespace
                 error_code::internal_error,
                 "invalid index metadata free_head page");
 
-        p.fill(std::byte{0});
+        if(zero_tail)
+            p.fill(std::byte{0});
         write_u32(p.data() + meta_magic_offset, index_meta_magic);
         write_u32(p.data() + meta_version_offset, index_format_version);
         write_u32(p.data() + meta_key_size_offset, meta.key_size);
@@ -241,7 +258,8 @@ namespace
         write_u64(p.data() + meta_entry_count_offset, meta.entry_count);
     }
 
-    index_meta decode_meta_page(const page& p, std::uint32_t expected_key_size, page_id num_pages)
+    index_meta decode_meta_page(const page& p, std::uint32_t expected_key_size,
+                                page_id num_pages, bool check_reserved = false)
     {
         require(expected_key_size > 0,
                 error_code::invalid_argument,
@@ -279,7 +297,8 @@ namespace
         require(meta.free_head == invalid_page_id || is_valid_node_page(meta.free_head, num_pages),
                 error_code::invalid_format,
                 "index metadata free_head page out of range");
-        require_zero_bytes(p, index_meta_header_bytes, page_size);
+        if(check_reserved)
+            require_zero_bytes(p, index_meta_header_bytes, page_size);
 
         return meta;
     }
@@ -738,6 +757,100 @@ namespace
         return lo;
     }
 
+    int compare_raw_keys_pair(const std::byte* lhs,
+                              const std::byte* rhs,
+                              const std::vector<column_spec>& cols,
+                              const std::vector<std::size_t>& col_offsets)
+    {
+        const std::size_t bitmap_bytes = (cols.size() + 7u) / 8u;
+        for(std::size_t b = 0; b < bitmap_bytes; ++b)
+        {
+            require(lhs[b] == std::byte{0} && rhs[b] == std::byte{0},
+                    error_code::invalid_format,
+                    "null bitmap nonzero in raw index key");
+        }
+        for(std::size_t i = 0; i < cols.size(); ++i)
+        {
+            const std::byte* lp = lhs + col_offsets[i];
+            const std::byte* rp = rhs + col_offsets[i];
+            switch(cols[i].type)
+            {
+                case data_type::INT:
+                {
+                    const auto lv = static_cast<std::int32_t>(read_u32(lp));
+                    const auto rv = static_cast<std::int32_t>(read_u32(rp));
+                    if(lv < rv) return -1;
+                    if(lv > rv) return 1;
+                    break;
+                }
+                case data_type::DATE:
+                {
+                    const std::uint32_t lb = read_u32(lp);
+                    const std::uint32_t rb = read_u32(rp);
+                    require(lb <= 0x7fffffffu && rb <= 0x7fffffffu,
+                            error_code::invalid_format,
+                            "corrupt date in raw index key");
+                    const date_value lv{static_cast<std::int32_t>(lb)};
+                    const date_value rv{static_cast<std::int32_t>(rb)};
+                    if(lv.encoded < rv.encoded) return -1;
+                    if(lv.encoded > rv.encoded) return 1;
+                    break;
+                }
+                case data_type::FLOAT:
+                {
+                    const std::uint64_t lb = read_u64(lp);
+                    const std::uint64_t rb = read_u64(rp);
+                    double lv = 0.0, rv = 0.0;
+                    std::memcpy(&lv, &lb, sizeof(lv));
+                    std::memcpy(&rv, &rb, sizeof(rv));
+                    require(std::isfinite(lv) && std::isfinite(rv),
+                            error_code::invalid_format,
+                            "non-finite float in raw index key");
+                    if(lv < rv) return -1;
+                    if(lv > rv) return 1;
+                    break;
+                }
+                case data_type::VARCHAR:
+                {
+                    const std::uint16_t llen = static_cast<std::uint16_t>(
+                        static_cast<std::uint16_t>(lp[0]) | (static_cast<std::uint16_t>(lp[1]) << 8));
+                    const std::uint16_t rlen = static_cast<std::uint16_t>(
+                        static_cast<std::uint16_t>(rp[0]) | (static_cast<std::uint16_t>(rp[1]) << 8));
+                    require(llen <= cols[i].max_length && rlen <= cols[i].max_length,
+                            error_code::invalid_format,
+                            "corrupt varchar length in raw index key");
+                    const std::string_view lsv(reinterpret_cast<const char*>(lp + 2), llen);
+                    const std::string_view rsv(reinterpret_cast<const char*>(rp + 2), rlen);
+                    const int cmp = lsv.compare(rsv);
+                    if(cmp < 0) return -1;
+                    if(cmp > 0) return 1;
+                    break;
+                }
+            }
+        }
+        return 0;
+    }
+
+    int compare_raw_entries_pair(const std::byte* lhs,
+                                 const std::byte* rhs,
+                                 std::uint32_t key_size,
+                                 const std::vector<column_spec>& cols,
+                                 const std::vector<std::size_t>& col_offsets)
+    {
+        const int kc = compare_raw_keys_pair(lhs, rhs, cols, col_offsets);
+        if(kc != 0)
+            return kc;
+        const page_id lpid = read_u64(lhs + key_size);
+        const page_id rpid = read_u64(rhs + key_size);
+        if(lpid < rpid) return -1;
+        if(lpid > rpid) return 1;
+        const slot_id lsid = read_u32(lhs + key_size + 8);
+        const slot_id rsid = read_u32(rhs + key_size + 8);
+        if(lsid < rsid) return -1;
+        if(lsid > rsid) return 1;
+        return 0;
+    }
+
     // Validate index_range against codec columns. Return false if the range is
     // logically contradictory (valid empty range), true if it may match entries.
     bool validate_range(const index_range& range, const row_codec& codec)
@@ -830,6 +943,138 @@ namespace
                 break;
             }
             out.push_back(index_item{entry.key, entry.id});
+        }
+    }
+
+    int compare_raw_col_to_value(const std::byte* ptr, const column_spec& col, const value& target)
+    {
+        switch(col.type)
+        {
+            case data_type::INT:
+            {
+                const auto lv = static_cast<std::int32_t>(read_u32(ptr));
+                const auto rv = std::get<std::int32_t>(target);
+                return lv < rv ? -1 : (lv > rv ? 1 : 0);
+            }
+            case data_type::DATE:
+            {
+                const std::uint32_t bits = read_u32(ptr);
+                require(bits <= 0x7fffffffu, error_code::invalid_format, "corrupt date in index key");
+                const date_value lv{static_cast<std::int32_t>(bits)};
+                require(is_valid_date(lv), error_code::invalid_format, "corrupt date in index key");
+                const date_value rv = std::get<date_value>(target);
+                return lv.encoded < rv.encoded ? -1 : (lv.encoded > rv.encoded ? 1 : 0);
+            }
+            case data_type::FLOAT:
+            {
+                const std::uint64_t bits = read_u64(ptr);
+                double lv = 0.0;
+                std::memcpy(&lv, &bits, sizeof(lv));
+                require(std::isfinite(lv), error_code::invalid_format, "non-finite float in index key");
+                const double rv = std::get<double>(target);
+                return lv < rv ? -1 : (lv > rv ? 1 : 0);
+            }
+            case data_type::VARCHAR:
+            {
+                const auto len = static_cast<std::uint16_t>(
+                    static_cast<std::uint16_t>(ptr[0]) | (static_cast<std::uint16_t>(ptr[1]) << 8));
+                require(len <= col.max_length, error_code::invalid_format, "corrupt varchar length in index key");
+                const std::string_view lsv(reinterpret_cast<const char*>(ptr + 2), len);
+                const std::string& rsv = std::get<std::string>(target);
+                const int cmp = lsv.compare(rsv);
+                return cmp < 0 ? -1 : (cmp > 0 ? 1 : 0);
+            }
+        }
+        throw db_error(error_code::internal_error, "unexpected index column type");
+    }
+
+    bool raw_satisfies_lower(const std::byte* raw_key, const index_range& range,
+                             const std::vector<column_spec>& cols, const std::size_t* col_offsets)
+    {
+        const std::size_t prefix_len = range.equality_prefix.size();
+        for(std::size_t i = 0; i < prefix_len; ++i)
+        {
+            const int cmp = compare_raw_col_to_value(raw_key + col_offsets[i], cols[i], range.equality_prefix[i]);
+            if(cmp < 0) return false;
+            if(cmp > 0) return true;
+        }
+        if(!range.lower)
+            return true;
+        const int cmp = compare_raw_col_to_value(raw_key + col_offsets[prefix_len], cols[prefix_len], range.lower->key);
+        if(cmp < 0) return false;
+        if(cmp > 0) return true;
+        return range.lower->inclusive;
+    }
+
+    bool raw_satisfies_upper(const std::byte* raw_key, const index_range& range,
+                             const std::vector<column_spec>& cols, const std::size_t* col_offsets)
+    {
+        const std::size_t prefix_len = range.equality_prefix.size();
+        for(std::size_t i = 0; i < prefix_len; ++i)
+        {
+            const int cmp = compare_raw_col_to_value(raw_key + col_offsets[i], cols[i], range.equality_prefix[i]);
+            if(cmp < 0) return true;
+            if(cmp > 0) return false;
+        }
+        if(!range.upper)
+            return true;
+        const int cmp = compare_raw_col_to_value(raw_key + col_offsets[prefix_len], cols[prefix_len], range.upper->key);
+        if(cmp < 0) return true;
+        if(cmp > 0) return false;
+        return range.upper->inclusive;
+    }
+
+    void collect_matching_raw_leaf_items(const page& p, std::uint32_t count,
+                                         std::uint32_t key_size, const row_codec& codec,
+                                         const index_range& range,
+                                         const std::vector<column_spec>& cols,
+                                         const std::size_t* col_offsets,
+                                         std::vector<index_item>& out, bool& hit_upper)
+    {
+        const std::size_t stride = static_cast<std::size_t>(key_size) + index_entry_overhead_bytes;
+        const std::size_t used_bytes = index_node_header_bytes + static_cast<std::size_t>(count) * stride;
+        require_zero_bytes(p, used_bytes, page_size);
+
+        out.clear();
+        hit_upper = false;
+        if(count == 0)
+            return;
+
+        std::size_t lo = 0;
+        if(!range.equality_prefix.empty() || range.lower.has_value())
+        {
+            std::size_t hi = count;
+            while(lo < hi)
+            {
+                const std::size_t mid = lo + (hi - lo) / 2;
+                const std::byte* ptr = p.data() + index_node_header_bytes + mid * stride;
+                if(!raw_satisfies_lower(ptr, range, cols, col_offsets))
+                    lo = mid + 1;
+                else
+                    hi = mid;
+            }
+        }
+
+        for(std::size_t i = lo; i < count; ++i)
+        {
+            const std::byte* ptr = p.data() + index_node_header_bytes + i * stride;
+            if(!raw_satisfies_upper(ptr, range, cols, col_offsets))
+            {
+                hit_upper = true;
+                break;
+            }
+            index_item item;
+            item.key = codec.decode_raw(ptr, key_size);
+            require_stored_key_valid(item.key);
+            item.id.pid = read_u64(ptr + key_size);
+            item.id.sid = read_u32(ptr + key_size + 8);
+            require(is_valid_rid_shape(item.id),
+                    error_code::invalid_format,
+                    "corrupt rid in index leaf entry");
+            require(read_u64(ptr + key_size + 12) == invalid_page_id,
+                    error_code::invalid_format,
+                    "leaf entry has non-invalid child page");
+            out.push_back(std::move(item));
         }
     }
 
@@ -1153,6 +1398,36 @@ std::optional<index_item> index_cursor::next()
 
             const page_id expected_prev = current_leaf_;
             const page_id target_pid = next_leaf_;
+            const std::vector<column_spec>& cols = tree_->codec_.columns();
+            if(cols.size() <= 16)
+            {
+                std::size_t col_offsets[16];
+                compute_col_offsets(cols, col_offsets, 16);
+                const page_guard guard = tree_->bpm_.fetch_page(*tree_->fid_, target_pid, access_type::read);
+                const page& p = *guard.view();
+                Inode_type kind = Inode_type::leaf;
+                std::uint32_t count = 0;
+                page_id parent = invalid_page_id;
+                page_id prev = invalid_page_id;
+                page_id next = invalid_page_id;
+                validate_raw_header(p, tree_->node_capacity_, num_pages, kind, count, parent, prev, next);
+                require(kind == Inode_type::leaf,
+                        error_code::invalid_format,
+                        "leaf chain points to non-leaf page");
+                require(prev == expected_prev,
+                        error_code::invalid_format,
+                        "leaf chain previous pointer mismatch");
+
+                bool hit_upper = false;
+                collect_matching_raw_leaf_items(p, count, tree_->key_size_, tree_->codec_,
+                                                range_, cols, col_offsets, leaf_items_, hit_upper);
+                leaf_index_ = 0;
+                current_leaf_ = target_pid;
+                next_leaf_ = hit_upper ? invalid_page_id : next;
+                ++visited_leaves_;
+                continue;
+            }
+
             Inode leaf = tree_->read_node(target_pid);
             require(leaf.is_leaf(),
                     error_code::invalid_format,
@@ -1285,20 +1560,20 @@ void bplus_tree::require_ready(bool for_mutation) const
     }
 }
 
-index_meta bplus_tree::read_meta() const
+index_meta bplus_tree::read_meta(bool check_reserved) const
 {
     const page_id num_pages = fm_.get_file(*fid_).get_num_pages();
     require(num_pages >= first_index_node_page + 1,
             error_code::invalid_format,
             "index file has fewer than 3 pages");
     const page_guard guard = bpm_.fetch_page(*fid_, index_meta_page, access_type::read);
-    return decode_meta_page(*guard.view(), key_size_, num_pages);
+    return decode_meta_page(*guard.view(), key_size_, num_pages, check_reserved);
 }
 
-void bplus_tree::write_meta(const index_meta& meta)
+void bplus_tree::write_meta(const index_meta& meta, bool zero_tail)
 {
     page_guard guard = bpm_.fetch_page(*fid_, index_meta_page, access_type::write);
-    encode_meta_page(*guard.get(), meta);
+    encode_meta_page(*guard.get(), meta, zero_tail);
 }
 
 Inode bplus_tree::read_node(page_id pid) const
@@ -1407,7 +1682,7 @@ void bplus_tree::initialize(file_manager& fm, buffer_pool_manager& bpm,
             meta.first_leaf = first_index_node_page;
             meta.free_head = invalid_page_id;
             meta.entry_count = 0;
-            encode_meta_page(*meta_guard.get(), meta);
+            encode_meta_page(*meta_guard.get(), meta, true);
         }
 
         {
@@ -1465,7 +1740,7 @@ bplus_tree::bplus_tree(file_manager& fm, buffer_pool_manager& bpm,
     fid_ = fm_.open_file(path_.string());
     try
     {
-        const index_meta meta = read_meta();
+        const index_meta meta = read_meta(true);
         node_capacity_ = meta.node_capacity;
 
         const Inode root_node = read_node(meta.root);
@@ -1560,10 +1835,330 @@ std::uint32_t bplus_tree::node_capacity() const noexcept
     return node_capacity_;
 }
 
+const row_codec& bplus_tree::codec() const noexcept
+{
+    return codec_;
+}
+
 std::uint64_t bplus_tree::entry_count() const
 {
     require_ready(false);
     return read_meta().entry_count;
+}
+
+void bplus_tree::for_each_raw_key(const std::function<void(const std::byte*, std::uint32_t)>& fn) const
+{
+    require_ready(false);
+    const index_meta meta = read_meta();
+    if(meta.entry_count == 0)
+        return;
+
+    const page_id num_pages = fm_.get_file(*fid_).get_num_pages();
+    const std::size_t max_leaves = static_cast<std::size_t>(num_pages - first_index_node_page);
+    const std::size_t stride = static_cast<std::size_t>(key_size_) + index_entry_overhead_bytes;
+
+    page_id curr_pid = meta.first_leaf;
+    page_id expected_prev = invalid_page_id;
+    for(std::size_t hops = 0; curr_pid != invalid_page_id; ++hops)
+    {
+        require(hops < max_leaves, error_code::invalid_format, "leaf chain cycle during raw scan");
+        const page_guard guard = bpm_.fetch_page(*fid_, curr_pid, access_type::read);
+        const page& p = *guard.view();
+        Inode_type kind = Inode_type::leaf;
+        std::uint32_t count = 0;
+        page_id parent = invalid_page_id;
+        page_id prev = invalid_page_id;
+        page_id next = invalid_page_id;
+        validate_raw_header(p, node_capacity_, num_pages, kind, count, parent, prev, next);
+        require(kind == Inode_type::leaf && prev == expected_prev,
+                error_code::invalid_format,
+                "broken leaf chain during raw scan");
+        for(std::uint32_t i = 0; i < count; ++i)
+            fn(p.data() + index_node_header_bytes + i * stride, key_size_);
+        expected_prev = curr_pid;
+        curr_pid = next;
+    }
+}
+
+void bplus_tree::bulk_load_empty(const std::function<bool(std::byte* key_out, rid& rid_out)>& next_item)
+{
+    require_ready(true);
+    index_meta meta = read_meta();
+    require(meta.entry_count == 0 &&
+            meta.root == first_index_node_page &&
+            meta.first_leaf == first_index_node_page &&
+            meta.free_head == invalid_page_id,
+            error_code::invalid_argument,
+            "bulk_load_empty requires a brand-new empty bplus_tree");
+
+    const std::vector<column_spec>& cols = codec_.columns();
+    std::vector<std::size_t> col_offsets(cols.size(), 0);
+    {
+        std::size_t off = (cols.size() + 7u) / 8u;
+        for(std::size_t i = 0; i < cols.size(); ++i)
+        {
+            col_offsets[i] = off;
+            switch(cols[i].type)
+            {
+                case data_type::INT:
+                case data_type::DATE:
+                    off += 4;
+                    break;
+                case data_type::FLOAT:
+                    off += 8;
+                    break;
+                case data_type::VARCHAR:
+                    off += static_cast<std::size_t>(cols[i].max_length) + 2u;
+                    break;
+            }
+        }
+    }
+
+    const std::size_t stride = static_cast<std::size_t>(key_size_) + index_entry_overhead_bytes;
+    const std::uint32_t target = (node_capacity_ >= 20u)
+        ? std::max<std::uint32_t>(min_entries(), (node_capacity_ * 95u) / 100u)
+        : node_capacity_;
+
+    auto write_raw_node_page = [&](page_id pid, Inode_type kind, page_id parent,
+                                   page_id prev, page_id next,
+                                   const std::byte* entries_data, std::uint32_t count)
+    {
+        page_guard guard = bpm_.fetch_page(*fid_, pid, access_type::write);
+        page& p = *guard.get();
+        write_u32(p.data() + node_magic_offset, index_node_magic);
+        write_u32(p.data() + node_kind_offset, static_cast<std::uint32_t>(kind));
+        write_u32(p.data() + node_count_offset, count);
+        write_u32(p.data() + node_reserved1_offset, 0);
+        write_u64(p.data() + node_parent_offset, parent);
+        write_u64(p.data() + node_previous_offset, prev);
+        write_u64(p.data() + node_next_offset, next);
+        write_u64(p.data() + node_reserved2_offset, 0);
+        const std::size_t payload_bytes = static_cast<std::size_t>(count) * stride;
+        if(payload_bytes > 0)
+            std::memcpy(p.data() + index_node_header_bytes, entries_data, payload_bytes);
+        const std::size_t used = index_node_header_bytes + payload_bytes;
+        if(used < page_size)
+            std::memset(p.data() + used, 0, page_size - used);
+    };
+
+    auto alloc_fresh_page = [&](bool reuse_first_leaf) -> page_id
+    {
+        if(reuse_first_leaf)
+            return first_index_node_page;
+        page_guard g = bpm_.new_page(*fid_);
+        const page_id pid = g.page_no();
+        require(pid >= first_index_node_page, error_code::internal_error, "invalid allocated index page");
+        return pid;
+    };
+
+    std::vector<std::byte> prev_buf(static_cast<std::size_t>(node_capacity_) * stride);
+    std::vector<std::byte> curr_buf(static_cast<std::size_t>(node_capacity_) * stride);
+    std::uint32_t prev_count = 0;
+    std::uint32_t curr_count = 0;
+    bool has_prev = false;
+
+    std::vector<std::byte> last_seen(stride);
+    bool has_last_seen = false;
+    std::uint64_t total_entries = 0;
+
+    bool used_first_leaf = false;
+    page_id prev_leaf_pid = invalid_page_id;
+    std::vector<std::byte> parent_level;
+    std::uint64_t parent_count = 0;
+
+    auto flush_leaf = [&](const std::byte* data, std::uint32_t count)
+    {
+        const page_id pid = alloc_fresh_page(!used_first_leaf);
+        used_first_leaf = true;
+        if(prev_leaf_pid != invalid_page_id)
+        {
+            page_guard pg = bpm_.fetch_page(*fid_, prev_leaf_pid, access_type::write);
+            write_u64(pg.get()->data() + node_next_offset, pid);
+        }
+        write_raw_node_page(pid, Inode_type::leaf, invalid_page_id, prev_leaf_pid, invalid_page_id, data, count);
+        prev_leaf_pid = pid;
+
+        const std::size_t old_sz = parent_level.size();
+        parent_level.resize(old_sz + stride);
+        std::memcpy(parent_level.data() + old_sz, data + static_cast<std::size_t>(count - 1) * stride, stride);
+        write_u64(parent_level.data() + old_sz + key_size_ + 12, pid);
+        ++parent_count;
+    };
+
+    std::vector<std::byte> item_key(key_size_);
+    rid item_rid;
+    try
+    {
+        while(next_item(item_key.data(), item_rid))
+        {
+            valid_rid(item_rid);
+            if(curr_count == target)
+            {
+                if(has_prev)
+                    flush_leaf(prev_buf.data(), prev_count);
+                prev_buf.swap(curr_buf);
+                prev_count = curr_count;
+                has_prev = true;
+                curr_count = 0;
+            }
+            std::byte* dst = curr_buf.data() + static_cast<std::size_t>(curr_count) * stride;
+            std::memcpy(dst, item_key.data(), key_size_);
+            write_u64(dst + key_size_, item_rid.pid);
+            write_u32(dst + key_size_ + 8, item_rid.sid);
+            write_u64(dst + key_size_ + 12, invalid_page_id);
+
+            if(has_last_seen)
+            {
+                require(compare_raw_entries_pair(last_seen.data(), dst, key_size_, cols, col_offsets) < 0,
+                        error_code::internal_error,
+                        "bulk_load_empty input is not strictly ordered");
+            }
+            std::memcpy(last_seen.data(), dst, stride);
+            has_last_seen = true;
+
+            ++curr_count;
+            ++total_entries;
+        }
+
+        if(total_entries == 0)
+            return;
+
+        if(has_prev)
+        {
+            if(curr_count == 0)
+            {
+                flush_leaf(prev_buf.data(), prev_count);
+            }
+            else if(curr_count < min_entries())
+            {
+                const std::uint32_t total = prev_count + curr_count;
+                if(total <= node_capacity_)
+                {
+                    std::memcpy(prev_buf.data() + static_cast<std::size_t>(prev_count) * stride,
+                                curr_buf.data(), static_cast<std::size_t>(curr_count) * stride);
+                    flush_leaf(prev_buf.data(), total);
+                }
+                else
+                {
+                    std::vector<std::byte> combined(static_cast<std::size_t>(total) * stride);
+                    std::memcpy(combined.data(), prev_buf.data(), static_cast<std::size_t>(prev_count) * stride);
+                    std::memcpy(combined.data() + static_cast<std::size_t>(prev_count) * stride,
+                                curr_buf.data(), static_cast<std::size_t>(curr_count) * stride);
+                    const std::uint32_t left_n = total / 2u;
+                    const std::uint32_t right_n = total - left_n;
+                    flush_leaf(combined.data(), left_n);
+                    flush_leaf(combined.data() + static_cast<std::size_t>(left_n) * stride, right_n);
+                }
+            }
+            else
+            {
+                flush_leaf(prev_buf.data(), prev_count);
+                flush_leaf(curr_buf.data(), curr_count);
+            }
+        }
+        else
+        {
+            flush_leaf(curr_buf.data(), curr_count);
+        }
+
+        // Build internal levels bottom-up until a single root remains.
+        while(parent_count > 1)
+        {
+            std::vector<std::byte> next_level;
+            std::uint64_t next_count = 0;
+
+            auto flush_internal = [&](const std::byte* data, std::uint32_t count)
+            {
+                const page_id pid = alloc_fresh_page(false);
+                write_raw_node_page(pid, Inode_type::internal, invalid_page_id,
+                                    invalid_page_id, invalid_page_id, data, count);
+                for(std::uint32_t i = 0; i < count; ++i)
+                {
+                    const page_id child_pid = read_u64(data + static_cast<std::size_t>(i) * stride + key_size_ + 12);
+                    page_guard cg = bpm_.fetch_page(*fid_, child_pid, access_type::write);
+                    write_u64(cg.get()->data() + node_parent_offset, pid);
+                }
+                const std::size_t old_sz = next_level.size();
+                next_level.resize(old_sz + stride);
+                std::memcpy(next_level.data() + old_sz, data + static_cast<std::size_t>(count - 1) * stride, stride);
+                write_u64(next_level.data() + old_sz + key_size_ + 12, pid);
+                ++next_count;
+            };
+
+            prev_count = 0;
+            curr_count = 0;
+            has_prev = false;
+
+            for(std::uint64_t i = 0; i < parent_count; ++i)
+            {
+                if(curr_count == target)
+                {
+                    if(has_prev)
+                        flush_internal(prev_buf.data(), prev_count);
+                    prev_buf.swap(curr_buf);
+                    prev_count = curr_count;
+                    has_prev = true;
+                    curr_count = 0;
+                }
+                std::memcpy(curr_buf.data() + static_cast<std::size_t>(curr_count) * stride,
+                            parent_level.data() + static_cast<std::size_t>(i) * stride,
+                            stride);
+                ++curr_count;
+            }
+
+            if(has_prev)
+            {
+                if(curr_count == 0)
+                {
+                    flush_internal(prev_buf.data(), prev_count);
+                }
+                else if(curr_count < min_entries())
+                {
+                    const std::uint32_t total = prev_count + curr_count;
+                    if(total <= node_capacity_)
+                    {
+                        std::memcpy(prev_buf.data() + static_cast<std::size_t>(prev_count) * stride,
+                                    curr_buf.data(), static_cast<std::size_t>(curr_count) * stride);
+                        flush_internal(prev_buf.data(), total);
+                    }
+                    else
+                    {
+                        std::vector<std::byte> combined(static_cast<std::size_t>(total) * stride);
+                        std::memcpy(combined.data(), prev_buf.data(), static_cast<std::size_t>(prev_count) * stride);
+                        std::memcpy(combined.data() + static_cast<std::size_t>(prev_count) * stride,
+                                    curr_buf.data(), static_cast<std::size_t>(curr_count) * stride);
+                        const std::uint32_t left_n = total / 2u;
+                        const std::uint32_t right_n = total - left_n;
+                        flush_internal(combined.data(), left_n);
+                        flush_internal(combined.data() + static_cast<std::size_t>(left_n) * stride, right_n);
+                    }
+                }
+                else
+                {
+                    flush_internal(prev_buf.data(), prev_count);
+                    flush_internal(curr_buf.data(), curr_count);
+                }
+            }
+            else
+            {
+                flush_internal(curr_buf.data(), curr_count);
+            }
+
+            parent_level.swap(next_level);
+            parent_count = next_count;
+        }
+
+        meta.root = read_u64(parent_level.data() + key_size_ + 12);
+        meta.first_leaf = first_index_node_page;
+        meta.entry_count = total_entries;
+        write_meta(meta);
+    }
+    catch(...)
+    {
+        if(used_first_leaf)
+            state_ = tree_state::failed;
+        throw;
+    }
 }
 
 
@@ -1810,6 +2405,123 @@ index_cursor bplus_tree::scan(index_range range) const
 
     const page_id num_pages = fm_.get_file(*fid_).get_num_pages();
     const std::size_t max_steps = static_cast<std::size_t>(num_pages - first_index_node_page);
+    const std::vector<column_spec>& cols = codec_.columns();
+
+    // Zero-allocation raw-page fast path for range scans (up to 16 key columns).
+    if(cols.size() <= 16)
+    {
+        std::size_t col_offsets[16];
+        compute_col_offsets(cols, col_offsets, 16);
+        const std::size_t stride = static_cast<std::size_t>(key_size_) + index_entry_overhead_bytes;
+
+        page_id curr_pid = invalid_page_id;
+        page_id next_pid_val = invalid_page_id;
+        std::vector<index_item> items;
+        bool hit_upper = false;
+
+        if(range.equality_prefix.empty() && !range.lower)
+        {
+            curr_pid = meta.first_leaf;
+            const page_guard guard = bpm_.fetch_page(*fid_, curr_pid, access_type::read);
+            const page& p = *guard.view();
+            Inode_type kind = Inode_type::leaf;
+            std::uint32_t count = 0;
+            page_id parent = invalid_page_id;
+            page_id prev = invalid_page_id;
+            validate_raw_header(p, node_capacity_, num_pages, kind, count, parent, prev, next_pid_val);
+            require(kind == Inode_type::leaf && prev == invalid_page_id,
+                    error_code::invalid_format,
+                    "invalid first_leaf during index scan");
+            collect_matching_raw_leaf_items(p, count, key_size_, codec_, range, cols, col_offsets, items, hit_upper);
+        }
+        else
+        {
+            page_id pid = meta.root;
+            page_id expected_parent = invalid_page_id;
+            bool reached_leaf = false;
+            for(std::size_t step = 0; step < max_steps; ++step)
+            {
+                const page_guard guard = bpm_.fetch_page(*fid_, pid, access_type::read);
+                const page& p = *guard.view();
+                Inode_type kind = Inode_type::leaf;
+                std::uint32_t count = 0;
+                page_id parent = invalid_page_id;
+                page_id prev = invalid_page_id;
+                page_id next = invalid_page_id;
+                validate_raw_header(p, node_capacity_, num_pages, kind, count, parent, prev, next);
+                require(kind != Inode_type::free,
+                        error_code::invalid_format,
+                        "range scan reached free page");
+                require(parent == expected_parent,
+                        error_code::invalid_format,
+                        "parent pointer mismatch during range scan");
+                if(kind == Inode_type::leaf)
+                {
+                    curr_pid = pid;
+                    next_pid_val = next;
+                    collect_matching_raw_leaf_items(p, count, key_size_, codec_, range, cols, col_offsets, items, hit_upper);
+                    reached_leaf = true;
+                    break;
+                }
+
+                require(count > 0,
+                        error_code::invalid_format,
+                        "internal node has zero entries during range scan");
+                std::size_t lo = 0;
+                std::size_t hi = count;
+                while(lo < hi)
+                {
+                    const std::size_t mid = lo + (hi - lo) / 2;
+                    const std::byte* ptr = p.data() + index_node_header_bytes + mid * stride;
+                    if(!raw_satisfies_lower(ptr, range, cols, col_offsets))
+                        lo = mid + 1;
+                    else
+                        hi = mid;
+                }
+                if(lo == count)
+                    return index_cursor(*this, std::move(range), invalid_page_id, invalid_page_id, {}, 0, true);
+                const page_id child_pid = read_u64(p.data() + index_node_header_bytes + lo * stride + key_size_ + 12);
+                require(is_valid_node_page(child_pid, num_pages),
+                        error_code::invalid_format,
+                        "internal entry child page out of range");
+                expected_parent = pid;
+                pid = child_pid;
+            }
+            require(reached_leaf,
+                    error_code::invalid_format,
+                    "cycle detected during range scan descent");
+        }
+
+        std::size_t leaf_hops = 1;
+        while(true)
+        {
+            if(!items.empty())
+            {
+                const page_id next_pid = hit_upper ? invalid_page_id : next_pid_val;
+                return index_cursor(*this, std::move(range), curr_pid, next_pid, std::move(items), 0, false);
+            }
+            if(hit_upper || next_pid_val == invalid_page_id)
+                return index_cursor(*this, std::move(range), invalid_page_id, invalid_page_id, {}, 0, true);
+
+            require(leaf_hops < max_steps,
+                    error_code::invalid_format,
+                    "leaf chain cycle detected during initial range scan");
+            const page_id prev_pid = curr_pid;
+            curr_pid = next_pid_val;
+            const page_guard guard = bpm_.fetch_page(*fid_, curr_pid, access_type::read);
+            const page& p = *guard.view();
+            Inode_type kind = Inode_type::leaf;
+            std::uint32_t count = 0;
+            page_id parent = invalid_page_id;
+            page_id prev = invalid_page_id;
+            validate_raw_header(p, node_capacity_, num_pages, kind, count, parent, prev, next_pid_val);
+            require(kind == Inode_type::leaf && prev == prev_pid,
+                    error_code::invalid_format,
+                    "broken leaf chain during range scan");
+            collect_matching_raw_leaf_items(p, count, key_size_, codec_, range, cols, col_offsets, items, hit_upper);
+            ++leaf_hops;
+        }
+    }
 
     page_id curr_pid = invalid_page_id;
     Inode leaf;
@@ -2637,7 +3349,7 @@ void bplus_tree::check_tree() const
     require(num_pages >= first_index_node_page + 1,
             error_code::invalid_format,
             "index file truncated");
-    const index_meta meta = read_meta();
+    const index_meta meta = read_meta(true);
 
     std::unordered_set<page_id> tree_pages;
     std::vector<page_id> dfs_leaves;

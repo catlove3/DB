@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <vector>
 
@@ -193,8 +194,8 @@ private:
     [[nodiscard]] std::uint32_t min_entries() const noexcept;
 
     // Low-level page I/O and free-page management (short-lived page_guards only).
-    index_meta read_meta() const;
-    void write_meta(const index_meta& meta);
+    index_meta read_meta(bool check_reserved = false) const;
+    void write_meta(const index_meta& meta, bool zero_tail = false);
     Inode read_node(page_id pid) const;
     void write_node(page_id pid, const Inode& node);
     void adopt_children(page_id parent_pid, const std::vector<Inode_entry>& entries);
@@ -258,7 +259,15 @@ public:
     [[nodiscard]] bool is_open() const noexcept;
     [[nodiscard]] std::uint32_t key_size() const noexcept;
     [[nodiscard]] std::uint32_t node_capacity() const noexcept;
+    [[nodiscard]] const row_codec& codec() const noexcept;
     [[nodiscard]] std::uint64_t entry_count() const;
+
+    // Zero-allocation leaf-chain scan yielding each entry's raw encoded key bytes.
+    void for_each_raw_key(const std::function<void(const std::byte*, std::uint32_t)>& fn) const;
+
+    // Bottom-up bulk load into an empty tree from a strictly increasing stream of
+    // (encoded_key_bytes, rid) items. Preserves all IBT1/IBN1 invariants.
+    void bulk_load_empty(const std::function<bool(std::byte* key_out, rid& rid_out)>& next_item);
 
     // Insert exact (key, id); duplicate user keys with distinct RIDs are allowed,
     // while an identical (key, id) entry raises internal_error.

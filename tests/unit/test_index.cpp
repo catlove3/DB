@@ -3,6 +3,7 @@
 #include <db/storage/file_manager.h>
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <limits>
@@ -692,6 +693,72 @@ void test_corruption_detection(temp_dir& tmp)
     }
 }
 
+void test_bulk_load_and_raw_scan(temp_dir& tmp)
+{
+    const row_codec codec = int_codec();
+    const std::uint32_t capacities[] = {4, 5, 7};
+    const std::size_t counts[] = {0, 1, 4, 5, 6, 17, 65, 257};
+
+    for(std::uint32_t cap : capacities)
+    {
+        for(std::size_t n : counts)
+        {
+            const fs::path p = tmp.path / ("bulk_" + std::to_string(cap) + "_" + std::to_string(n) + ".idx");
+            file_manager fm;
+            buffer_pool_manager bpm(fm, 6);
+            bplus_tree::initialize(fm, bpm, p, codec, bplus_tree_options{cap});
+            bplus_tree tree(fm, bpm, p, codec);
+
+            std::size_t pos = 0;
+            tree.bulk_load_empty([&](std::byte* key_out, rid& rid_out) -> bool
+            {
+                if(pos >= n)
+                    return false;
+                const record_bytes enc = codec.encode({static_cast<std::int32_t>(pos * 2)});
+                std::memcpy(key_out, enc.data(), enc.size());
+                rid_out = make_rid(static_cast<page_id>(first_record_data_page + (pos / 10)),
+                                   static_cast<slot_id>(pos % 10));
+                ++pos;
+                return true;
+            });
+
+            tree.check_tree();
+            CHECK(tree.entry_count() == n);
+
+            // Verify raw leaf scan count and order.
+            std::size_t raw_seen = 0;
+            tree.for_each_raw_key([&](const std::byte*, std::uint32_t ksz)
+            {
+                CHECK(ksz == codec.record_size());
+                ++raw_seen;
+            });
+            CHECK(raw_seen == n);
+
+            // Verify range scan via raw-page fast path.
+            std::size_t scan_seen = 0;
+            {
+                index_cursor cur = tree.scan();
+                while(std::optional<index_item> item = cur.next())
+                {
+                    CHECK(std::get<std::int32_t>(item->key[0]) == static_cast<std::int32_t>(scan_seen * 2));
+                    ++scan_seen;
+                }
+            }
+            CHECK(scan_seen == n);
+
+            // Verify subsequent mutations on bulk-loaded tree preserve all invariants.
+            if(n > 0)
+            {
+                tree.insert({static_cast<std::int32_t>(1)}, make_rid(100, 1));
+                CHECK(tree.contains({static_cast<std::int32_t>(1)}));
+                CHECK(tree.erase({static_cast<std::int32_t>(0)}, make_rid(first_record_data_page, 0)));
+                tree.check_tree();
+            }
+            tree.close();
+        }
+    }
+}
+
 } // namespace
 
 int main()
@@ -705,6 +772,7 @@ int main()
     test_composite_and_float_keys(tmp);
     test_reopen_persistence(tmp);
     test_corruption_detection(tmp);
+    test_bulk_load_and_raw_scan(tmp);
 
     if(failures != 0)
     {
