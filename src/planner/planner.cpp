@@ -632,16 +632,33 @@ struct plan_validator
                 case join_algorithm::nested_loop:
                 case join_algorithm::block_nested_loop:
                     require(!join.inner_access, "unexpected inner index access");
+                    require(join.hash_keys.empty(), "unexpected hash join keys");
                     break;
                 case join_algorithm::index_nested_loop:
                 {
                     require(join.inner_access.has_value(), "missing inner index access");
+                    require(join.hash_keys.empty(), "unexpected hash join keys");
                     auto right = target.right;
                     if (const auto* filter = input(right).get_if<filter_node>())
                         right = filter->input;
                     const auto* scan = input(right).get_if<scan_node>();
                     require(scan != nullptr, "index join needs a scan or filtered scan on the right");
                     check_index(*join.inner_access, *scan, target.left);
+                    break;
+                }
+                case join_algorithm::hash_join:
+                {
+                    require(!join.inner_access, "unexpected inner index access on hash join");
+                    require(!join.hash_keys.empty(), "hash join requires at least one key pair");
+                    const auto& lcols = input(target.left).output->get<rows_output>().columns;
+                    const auto& rcols = input(target.right).output->get<rows_output>().columns;
+                    for (const auto& kp : join.hash_keys)
+                    {
+                        require(kp.left_ordinal < lcols.size() && kp.right_ordinal < rcols.size(),
+                                "hash join key ordinal out of range");
+                        require(lcols[kp.left_ordinal].type == rcols[kp.right_ordinal].type,
+                                "hash join key types do not match");
+                    }
                     break;
                 }
                 default:
@@ -666,8 +683,11 @@ struct plan_validator
                 if (const auto* access = std::get_if<index_access>(&scan.access))
                     account(*access);
             for (const auto& join : choices[query].joins)
+            {
                 if (join.inner_access)
                     account(*join.inner_access);
+                account(join.hash_keys);
+            }
         }
         query = invalid_graph_id;
     }

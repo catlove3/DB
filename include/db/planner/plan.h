@@ -354,7 +354,12 @@ struct scan_choice
 
 enum class join_algorithm
 {
-    nested_loop, block_nested_loop, index_nested_loop
+    nested_loop, block_nested_loop, index_nested_loop, hash_join
+};
+struct join_key_pair
+{
+    std::size_t left_ordinal = 0;
+    std::size_t right_ordinal = 0;
 };
 struct join_choice
 {
@@ -363,6 +368,11 @@ struct join_choice
     // Only index_nested_loop uses this; its right input must resolve to a
     // fixed Scan/Filter(Scan). The complete join/inner filters remain in the graph.
     std::optional<index_access> inner_access;
+    // Only hash_join uses these: equi-join column pairs (left_ordinal, right_ordinal).
+    std::vector<join_key_pair> hash_keys;
+    // When true on hash_join, build a Blocked Bloom Filter on left keys and push it
+    // down to the right Probe Scan/Filter(Scan) before row decoding.
+    bool enable_bloom_filter = false;
 };
 struct query_implementation
 {

@@ -24,6 +24,8 @@ struct optimizer_options
     bool enable_index_scan = false;
     bool enable_index_join = false;
     bool enable_join_reordering = false;
+    bool enable_hash_join = false;
+    bool enable_runtime_bloom_filter = false;
     std::size_t max_index_ranges = 64;
     std::size_t max_join_candidates = 256;
     std::size_t max_join_tables = 8;

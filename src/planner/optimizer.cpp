@@ -1519,28 +1519,16 @@ join_choice select_join_choice(query_plan& plan, const plan_analysis& analysis,
                                const planner_options& options)
 {
     const join_algorithm fallback_algo =
-        (optimization.enable_index_join || optimization.enable_join_reordering)
+        (optimization.enable_index_join || optimization.enable_join_reordering || optimization.enable_hash_join)
             ? join_algorithm::block_nested_loop
             : join_algorithm::nested_loop;
-    join_choice baseline{join_id, fallback_algo, std::nullopt};
-    if (!optimization.enable_index_join)
+    join_choice baseline{join_id, fallback_algo, std::nullopt, {}, false};
+    if (!optimization.enable_index_join && !optimization.enable_hash_join)
         return baseline;
 
     query_graph& graph = plan.queries[q];
     const query_analysis& qfacts = analysis.queries[q];
     const join_node& join = graph.at(join_id).get<join_node>();
-
-    // Right input must resolve to a fixed Scan or Filter(Scan).
-    node_id inner_scan_id = join.right;
-    node_id inner_filter_id;
-    if (const auto* inner_flt = graph.at(inner_scan_id).get_if<filter_node>())
-    {
-        inner_filter_id = inner_scan_id;
-        inner_scan_id = inner_flt->input;
-    }
-    const auto* inner_scan = graph.at(inner_scan_id).get_if<scan_node>();
-    if (!inner_scan || inner_scan->table.schema.indexes.empty())
-        return baseline;
 
     // Require a Filter directly on top of this Join providing join conditions.
     const node_id join_filter_id = consumers[join_id.value];
@@ -1553,17 +1541,71 @@ join_choice select_join_choice(query_plan& plan, const plan_analysis& analysis,
         if (qfacts.nodes[t.value].may_raise)
             return baseline;
 
+    const result_schema& left_schema = graph.at(join.left).output->get<rows_output>().columns;
+    const result_schema& right_schema = graph.at(join.right).output->get<rows_output>().columns;
+    const std::size_t left_width = left_schema.size();
+
+    auto try_hash_join = [&]() -> join_choice
+    {
+        if (!optimization.enable_hash_join)
+            return baseline;
+        if (qfacts.nodes[join.left.value].may_raise || qfacts.nodes[join.right.value].may_raise)
+            return baseline;
+
+        std::vector<join_key_pair> hash_keys;
+        for (node_id term : join_conjuncts)
+        {
+            const auto* cmp = graph.at(term).get_if<comparison_node>();
+            if (!cmp || cmp->operation != comparison_operator::equal)
+                continue;
+            const auto* lcol = graph.at(cmp->left).get_if<column_node>();
+            const auto* rcol = graph.at(cmp->right).get_if<column_node>();
+            if (!lcol || !rcol || lcol->input.value != join_id.value || rcol->input.value != join_id.value)
+                continue;
+            std::optional<join_key_pair> kp;
+            if (lcol->ordinal < left_width && rcol->ordinal >= left_width)
+                kp = join_key_pair{lcol->ordinal, rcol->ordinal - left_width};
+            else if (rcol->ordinal < left_width && lcol->ordinal >= left_width)
+                kp = join_key_pair{rcol->ordinal, lcol->ordinal - left_width};
+            if (!kp)
+                continue;
+            if (left_schema[kp->left_ordinal].type != right_schema[kp->right_ordinal].type)
+                continue;
+            const bool dup = std::any_of(hash_keys.begin(), hash_keys.end(), [&](const join_key_pair& e) {
+                return e.left_ordinal == kp->left_ordinal && e.right_ordinal == kp->right_ordinal;
+            });
+            if (!dup)
+                hash_keys.push_back(*kp);
+        }
+        if (hash_keys.empty())
+            return baseline;
+        return join_choice{join_id, join_algorithm::hash_join, std::nullopt,
+                           std::move(hash_keys), optimization.enable_runtime_bloom_filter};
+    };
+
+    if (!optimization.enable_index_join)
+        return try_hash_join();
+
+    // Right input must resolve to a fixed Scan or Filter(Scan) for index_nested_loop.
+    node_id inner_scan_id = join.right;
+    node_id inner_filter_id;
+    if (const auto* inner_flt = graph.at(inner_scan_id).get_if<filter_node>())
+    {
+        inner_filter_id = inner_scan_id;
+        inner_scan_id = inner_flt->input;
+    }
+    const auto* inner_scan = graph.at(inner_scan_id).get_if<scan_node>();
+    if (!inner_scan || inner_scan->table.schema.indexes.empty())
+        return try_hash_join();
+
     std::vector<node_id> inner_conjuncts;
     if (inner_filter_id.value != invalid_graph_id)
     {
         flatten_and_terms(graph, graph.at(inner_filter_id).get<filter_node>().condition, inner_conjuncts);
         for (node_id t : inner_conjuncts)
             if (qfacts.nodes[t.value].may_raise)
-                return baseline;
+                return try_hash_join();
     }
-
-    const result_schema& left_schema = graph.at(join.left).output->get<rows_output>().columns;
-    const std::size_t left_width = left_schema.size();
 
     // Represent candidate probe operands before creating any rebound graph nodes.
     struct pending_bound
@@ -1625,7 +1667,7 @@ join_choice select_join_choice(query_plan& plan, const plan_analysis& analysis,
     }
 
     if (pending.empty())
-        return baseline;
+        return try_hash_join();
 
     // Encode pending index into raw_key_bound.operand temporarily to reuse match_index_from_bounds.
     std::vector<raw_key_bound> raw_bounds;
@@ -1651,7 +1693,7 @@ join_choice select_join_choice(query_plan& plan, const plan_analysis& analysis,
     }
 
     if (!best)
-        return baseline;
+        return try_hash_join();
 
     // Count how many new outer-row probe column_nodes we need; verify max_nodes budget first.
     std::vector<std::size_t> unique_outer_ords;
@@ -1663,7 +1705,7 @@ join_choice select_join_choice(query_plan& plan, const plan_analysis& analysis,
             unique_outer_ords.push_back(p.outer_ordinal);
     }
     if (count_total_nodes(plan) + unique_outer_ords.size() > options.max_nodes)
-        return baseline;
+        return try_hash_join();
 
     // Append rebound outer-row probe column_nodes (input = join.left) and rewrite operand IDs.
     std::vector<std::pair<std::size_t, node_id>> probe_nodes;
@@ -1695,7 +1737,7 @@ join_choice select_join_choice(query_plan& plan, const plan_analysis& analysis,
         }
     }
 
-    return join_choice{join_id, join_algorithm::index_nested_loop, std::move(best->access)};
+    return join_choice{join_id, join_algorithm::index_nested_loop, std::move(best->access), {}, false};
 }
 
 
