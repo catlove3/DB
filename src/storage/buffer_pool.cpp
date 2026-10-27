@@ -482,4 +482,597 @@ bool  LRU_list::record_access(frame_id fid)noexcept
 
 
 
+/*
+
+Class: PAGE GUARD
+
+Docs:
+    A move-only RAII handle for managing page access in the buffer pool.
+    Keeps the associated frame pinned during its lifetime and automatically
+    unpins it upon release or destruction.
+    Provides read-only or writable access to the underlying page.
+
+Class Methods:
+    ~page_guard()                  -> release the held frame automatically
+    page_guard(page_guard&&)       -> transfer ownership from another guard
+    operator=(page_guard&&)        -> release the current frame and take
+                                      ownership from another guard
+    view()                         -> get a const pointer to the page;
+                                      nullptr if the guard is invalid
+    get()                          -> get a mutable pointer to the page;
+                                      nullptr if invalid or not writable
+    release()                      -> unpin the frame and invalidate the guard
+    frame()                        -> get the associated frame ID
+    file()                         -> get the ID of the file containing the page
+    page_no()                      -> get the page ID within the file
+    writable()                     -> whether the guard permits write access
+    operator bool()                -> whether the guard is valid
+
+*/
+
+
+page_guard::page_guard(frame_id fid,buffer_pool_manager* bpm_,bool can_write_)noexcept:f(fid),bpm(bpm_),can_write(can_write_)
+{
+    bpm->pin(f);
+}
+
+page_guard::page_guard(page_guard && ppp)noexcept
+{
+    f = ppp.f;
+    bpm = ppp.bpm;
+    can_write = ppp.can_write;
+
+    ppp.f = invalid_frame_id;
+    ppp.bpm = nullptr;
+    ppp.can_write = false;
+}
+
+page_guard &page_guard::operator=(page_guard && ppp)noexcept
+{
+    if (this == &ppp)
+        return *this;
+
+    release();
+
+    f = ppp.f;
+    bpm = ppp.bpm;
+    can_write = ppp.can_write;
+
+    ppp.f = invalid_frame_id;
+    ppp.bpm = nullptr;
+    ppp.can_write = false;
+
+    return *this;
+}
+
+
+page_guard::~page_guard()noexcept
+{
+    release();
+}
+
+
+page_guard::operator bool()const noexcept
+{
+    return bpm != nullptr && f != invalid_frame_id;
+}
+
+void page_guard::release()noexcept
+{
+    bool released =  !this->operator bool();
+    if(released)
+        return;
+    buffer_pool_manager * tmp = bpm;
+    frame_id tmp_f = f;
+    bpm = nullptr;
+    f = invalid_frame_id;
+    can_write = false;
+
+    tmp->unpin(tmp_f);
+}
+
+
+const page * page_guard::view()const noexcept
+{
+    if(!bool(*this)) return nullptr;
+    const db::frame * fr = bpm->get_frame(f);
+    if(fr == nullptr)return nullptr;
+    return &(fr->_page);
+}
+
+
+page* page_guard::get()noexcept
+{
+    if(!bool(*this) || !can_write) return nullptr;
+    db::frame * fr = bpm->get_frame(f);
+    if(fr == nullptr) return nullptr;
+
+    bpm->mark_dirty(f);
+    return &(fr->_page);
+}
+
+
+frame_id page_guard::frame()const noexcept
+{
+    return f;
+}
+
+
+file_id page_guard::file()const noexcept
+{
+    if (!bool(*this))
+        return 0;
+    const db::frame * fr = bpm->get_frame(f);
+    return fr ? fr->fid : 0;
+}
+
+page_id page_guard::page_no()const noexcept
+{
+    if (!bool(*this))
+        return 0;
+    const db::frame * fr = bpm->get_frame(f);
+    return fr ? fr->pid : 0;
+}
+
+
+bool page_guard::writable()const noexcept
+{
+    return can_write;
+}
+
+
+/*
+
+Class : BUFFER POOL MANAGER
+
+Docs:
+    Single-threaded page cache. The page table and per-file page sets describe
+    the same resident frames. See docs/BUFFER_POOL.zh-CN.md for lifecycle,
+    error handling, statistics and examples.
+*/
+
+frame * buffer_pool_manager::get_frame(frame_id fid)noexcept
+{
+    if(fid >= frames.size()) return nullptr;
+    return &frames[fid];
+}
+
+const frame * buffer_pool_manager::get_frame(frame_id fid)const noexcept
+{
+    if(fid >= frames.size()) return nullptr;
+    return &frames[fid];
+}
+
+frame_id buffer_pool_manager::find_frame(file_id fid,page_id pid)const
+{
+    return table.query(fid,pid);
+}
+
+
+frame_id buffer_pool_manager::acquire_frame()
+{
+    //尝试利用free list中的空页
+    frame_id candidate = free_frames.get_empty_frame();
+    if(candidate != invalid_frame_id)
+        return candidate;
+
+    //没有空闲的话，在lru cache中找一个
+    candidate = lru.victim(false);
+    if(candidate == invalid_frame_id)
+        return candidate;
+
+    frame * fr = get_frame(candidate);
+    if(!fr)
+        return invalid_frame_id;
+    //如果脏了的话就写回去
+    if(fr->dirty)
+        write_back(*fr);
+
+    remove_mapping(candidate);
+    lru.victim(true,candidate);
+    fr->reset();
+
+    stat.evictions += 1;
+    return candidate;
+}
+
+
+void buffer_pool_manager::pin(frame_id fid)noexcept
+{
+    frame * fr = get_frame(fid);
+    if(fr == nullptr)
+        return;
+
+    if(fr->pin_count == 0)
+        lru.pin(fid);
+
+    fr->pin_count += 1;
+}
+
+
+void buffer_pool_manager::unpin(frame_id fid)noexcept
+{
+    frame * fr = get_frame(fid);
+    if(fr == nullptr)
+        return;
+    if(fr->pin_count <= 0) return;
+
+    fr->pin_count -= 1;
+    if(fr->pin_count == 0)
+        lru.unpin(fid);
+}
+
+
+void buffer_pool_manager::mark_dirty(frame_id fid)noexcept
+{
+    frame * fr = get_frame(fid);
+    if(fr == nullptr)
+        return;
+
+    if(!fr->dirty)
+        fr->dirty = true;
+}
+
+
+void buffer_pool_manager::write_back(frame & fr)
+{
+    if (!fr.valid || !fr.dirty)
+        return;
+
+    file_id fid = fr.fid;
+    page_id pid = fr.pid;
+    db::file_handle & fh = fm.get_file(fid);
+    fh.write_page(pid,fr._page);
+    // A guard may still modify a previously returned mutable pointer.
+    fr.dirty = (fr.pin_count != 0);
+    stat.writebacks += 1;
+}
+
+
+
+void buffer_pool_manager::add_mapping(frame_id fid)
+{
+    const db::frame & fr = frames[fid];
+    auto result = file_pages.try_emplace(fr.fid);
+    auto file_it = result.first;
+
+    try {
+        if (!file_it->second.insert(fr.pid).second)
+            throw std::logic_error("duplicate file-page mapping");
+    }
+    catch (...) {
+        if (result.second && file_it->second.empty())
+            file_pages.erase(file_it);
+        throw;
+    }
+
+    try {
+        if (!table.insert(fr.fid, fr.pid, fid))
+            throw std::logic_error("duplicate page mapping");
+    }
+    catch (...) {
+        file_it->second.erase(fr.pid);
+        if (file_it->second.empty())
+            file_pages.erase(file_it);
+        throw;
+    }
+}
+
+void buffer_pool_manager::remove_mapping(frame_id fid)
+{
+    frame * fr = get_frame(fid);
+    if(fr == nullptr)
+        return;
+
+    file_id _fid = fr->fid;
+    page_id pid = fr->pid;
+
+    table.erase(_fid,pid);
+    auto file_it = file_pages.find(_fid);
+    if (file_it != file_pages.end()) {
+        file_it->second.erase(pid);
+        if (file_it->second.empty())
+            file_pages.erase(file_it);
+    }
+}
+
+
+buffer_pool_manager::buffer_pool_manager(file_manager & fm_,std::size_t frame_count) :  fm(fm_),
+                                                                                        frames(checked_frame_count(frame_count)),
+                                                                                        table(),
+                                                                                        free_frames(frame_count),
+                                                                                        lru(frame_count)
+{
+    table.reserve(frame_count);
+}
+
+
+page_guard buffer_pool_manager::fetch_page(file_id fid,page_id pid,access_type access)
+{
+    //先从buffer pool之中寻找
+    frame_id candidate = find_frame(fid,pid);
+    bool can_write = (access == access_type::write);
+    if(candidate != invalid_frame_id)
+    {
+        stat.hits += 1;
+        lru.record_access(candidate);
+        return page_guard(candidate,this,can_write);
+    }
+
+    stat.misses += 1;
+    db::file_handle & fh = fm.get_file(fid);
+    candidate = acquire_frame();
+    if(candidate == invalid_frame_id)
+        throw std::runtime_error("buffer pool exhausted");
+
+    frame * fr = get_frame(candidate);
+    try{
+        page & p = fr->_page;
+        fh.read_page(pid,p);
+        fr->set(fid,pid);
+        add_mapping(candidate);
+    }
+    catch(...){
+        if(fr)
+            fr->reset();
+        free_frames.push(candidate);
+        throw;
+    };
+
+
+    lru.record_access(candidate);
+    return page_guard(candidate,this,can_write);
+}
+
+
+page_guard buffer_pool_manager::new_page(file_id fid)
+{
+    db::file_handle & fh = fm.get_file(fid);
+    frame_id id = acquire_frame();
+    if(id == invalid_frame_id)
+        throw std::runtime_error("buffer pool exhausted");
+
+    frame & _frame = frames[id];
+    try{
+        page_id pid = fh.allocate_page();
+        _frame._page.fill(std::byte(0));
+        _frame.set(fid,pid);
+        add_mapping(id);
+    }
+    catch (...) {
+        _frame.reset();
+        free_frames.push(id);
+        throw;
+    }
+    lru.record_access(id);
+    return page_guard(id, this, true);
+}
+
+
+bool buffer_pool_manager::flush_page(file_id fid, page_id pid)
+{
+    frame_id candidate = find_frame(fid,pid);
+    if(candidate == invalid_frame_id)
+        return false;
+
+    db::frame & fr = frames[candidate];
+    write_back(fr);
+    return true;
+}
+
+std::size_t buffer_pool_manager::flush_file(file_id fid)
+{
+    auto file_it = file_pages.find(fid);
+    if (file_it == file_pages.end())
+        return 0;
+
+    std::size_t count = 0;
+    for (page_id pid : file_it->second) {
+        db::frame & fr = frames[find_frame(fid, pid)];
+        if (fr.dirty) {
+            write_back(fr);
+            ++count;
+        }
+    }
+
+    return count;
+}
+
+std::size_t buffer_pool_manager::flush_all()
+{
+    std::size_t count = 0;
+    for (db::frame & fr : frames) {
+        if (fr.valid && fr.dirty) {
+            write_back(fr);
+            ++count;
+        }
+    }
+    return count;
+}
+
+bool buffer_pool_manager::evict_page(file_id fid, page_id pid)
+{
+    frame_id id = find_frame(fid, pid);
+    if (id == invalid_frame_id || frames[id].pin_count != 0)
+        return false;
+
+    db::frame & fr = frames[id];
+    write_back(fr);
+    remove_mapping(id);
+    lru.victim(true, id);
+    fr.reset();
+    free_frames.push(id);
+    ++stat.evictions;
+    return true;
+}
+
+bool buffer_pool_manager::discard_page(file_id fid, page_id pid)
+{
+    frame_id id = find_frame(fid, pid);
+    if (id == invalid_frame_id || frames[id].pin_count != 0)
+        return false;
+
+    remove_mapping(id);
+    lru.victim(true, id);
+    frames[id].reset();
+    free_frames.push(id);
+    return true;
+}
+
+std::size_t buffer_pool_manager::flush_and_invalidate_file(file_id fid)
+{
+    auto file_it = file_pages.find(fid);
+    if (file_it == file_pages.end())
+        return 0;
+
+    for (page_id pid : file_it->second) {
+        if (frames[find_frame(fid, pid)].pin_count != 0)
+            throw std::runtime_error("file still has pinned pages");
+    }
+
+    // Keep every mapping until all writes have succeeded.
+    flush_file(fid);
+    const std::size_t count = file_it->second.size();
+    for (std::size_t i = 0; i < count; ++i) {
+        // Removing the last page erases its file bucket, so reacquire it.
+        file_it = file_pages.find(fid);
+        page_id pid = *file_it->second.begin();
+        discard_page(fid, pid);
+    }
+    return count;
+}
+
+void buffer_pool_manager::shutdown()
+{
+    for (const db::frame & fr : frames) {
+        if (fr.pin_count != 0)
+            throw std::runtime_error("buffer pool still has pinned pages");
+    }
+    flush_all();
+    table.clear();
+    file_pages.clear();
+    lru.clear();
+    for (db::frame & fr : frames)
+        fr.reset();
+    free_frames.clear();
+}
+
+buffer_pool_manager::~buffer_pool_manager() noexcept
+{
+    for (db::frame & fr : frames) {
+        try {
+            write_back(fr);
+        }
+        catch (...) {
+            // Report write errors through explicit shutdown(), not destruction.
+        }
+    }
+}
+
+std::size_t buffer_pool_manager::frame_count() const noexcept
+{
+    return frames.size();
+}
+
+std::size_t buffer_pool_manager::free_frame_count() const noexcept
+{
+    return free_frames.size();
+}
+
+std::size_t buffer_pool_manager::cached_page_count() const noexcept
+{
+    return table.size();
+}
+
+const buffer_pool_stats & buffer_pool_manager::stats() const noexcept
+{
+    return stat;
+}
+
+void buffer_pool_manager::check_invariants() const
+{
+    auto require = [](bool ok, const char * message) {
+        if (!ok)
+            throw std::logic_error(message);
+    };
+
+    const std::size_t capacity = frames.size();
+    std::size_t resident = 0;
+    for (std::size_t i = 0; i < capacity; ++i) {
+        frame_id id = static_cast<frame_id>(i);
+        const db::frame & fr = frames[i];
+        require(lru.pinned[i] == (fr.pin_count != 0), "pin state mismatch");
+        if (fr.valid) {
+            ++resident;
+            require(!free_frames.contains(id), "valid frame is free");
+            require(lru.contains(id), "valid frame missing from LRU");
+            require(table.query(fr.fid, fr.pid) == id, "frame mapping mismatch");
+            auto file_it = file_pages.find(fr.fid);
+            require(file_it != file_pages.end() && file_it->second.count(fr.pid) == 1,
+                    "frame missing from file index");
+        }
+        else {
+            require(free_frames.contains(id), "invalid frame is not free");
+            require(!lru.contains(id), "invalid frame is in LRU");
+            require(fr.pin_count == 0 && !fr.dirty, "invalid frame has active state");
+        }
+    }
+    require(table.size() == resident, "page table size mismatch");
+    require(lru.size() == resident, "LRU size mismatch");
+    require(free_frames.size() + resident == capacity, "frame count mismatch");
+
+    std::size_t indexed = 0;
+    for (const auto & file_entry : file_pages) {
+        require(!file_entry.second.empty(), "empty file index bucket");
+        for (page_id pid : file_entry.second) {
+            frame_id id = table.query(file_entry.first, pid);
+            require(id < capacity, "file index has no page mapping");
+            const db::frame & fr = frames[id];
+            require(fr.valid && fr.fid == file_entry.first && fr.pid == pid,
+                    "file index identity mismatch");
+            ++indexed;
+        }
+    }
+    require(indexed == resident, "file index size mismatch");
+    for (const auto & entry : table.hash_table) {
+        require(entry.second < capacity, "mapping frame ID out of range");
+        const db::frame & fr = frames[entry.second];
+        require(fr.valid && fr.fid == entry.first.fid && fr.pid == entry.first.pid,
+                "page table identity mismatch");
+    }
+
+    // Validate links as well as membership bits; bound walks to detect cycles.
+    std::vector<bool> seen(capacity, false);
+    std::size_t count = 0;
+    frame_id id = free_frames.head;
+    while (id != invalid_frame_id) {
+        require(id < capacity && !seen[id], "invalid free list link or cycle");
+        require(free_frames.linked[id], "free list membership mismatch");
+        seen[id] = true;
+        ++count;
+        id = free_frames.next[id];
+    }
+    require(count == free_frames.size(), "free list link count mismatch");
+    for (std::size_t i = 0; i < capacity; ++i)
+        require(seen[i] == free_frames.linked[i], "unreachable free frame");
+
+    std::fill(seen.begin(), seen.end(), false);
+    count = 0;
+    frame_id previous = invalid_frame_id;
+    id = lru.list.head;
+    while (id != invalid_frame_id) {
+        require(id < capacity && !seen[id], "invalid LRU link or cycle");
+        require(lru.list.linked[id] && lru.list.prev[id] == previous,
+                "LRU link mismatch");
+        seen[id] = true;
+        ++count;
+        previous = id;
+        id = lru.list.next[id];
+    }
+    require(previous == lru.list.tail, "LRU tail mismatch");
+    require(count == lru.size(), "LRU link count mismatch");
+    for (std::size_t i = 0; i < capacity; ++i)
+        require(seen[i] == lru.list.linked[i], "unreachable LRU frame");
+}
+
 }
