@@ -22,7 +22,7 @@ function(idbs_configure_target target)
     endif()
 endfunction()
 
-add_library(db_common STATIC src/common/cli.cpp)
+add_library(db_common STATIC src/common/cli.cpp src/common/error.cpp)
 target_include_directories(db_common PUBLIC "${PROJECT_SOURCE_DIR}/include")
 idbs_configure_target(db_common)
 
