@@ -614,4 +614,169 @@ namespace
     }
 }
 
+/*
+    CLASS : CATALOG STORE
+    docs:
+        Own the data-root path and persist catalog value snapshots as JSON.
+        JSON types, conversions and filesystem helpers stay private to this file.
+        Database/table creation and table leases are implemented separately by the manager.
+
+    layout:
+        <root>/engine.meta.json                     -> root_catalog
+        <root>/databases/<database_id>/catalog.json -> database_catalog
+        <root>/databases/<database_id>/tables/<table_id>.heap
+        <root>/databases/<database_id>/indexes/<index_id>.bpt
+        JSON field names match schema members; enum values use explicit string names.
+        Defaults contain type/value, and an absent primary key is JSON null.
+
+    methods:
+        init_meta     : Create directories and an empty root catalog; reject an existing catalog.
+        load_root     : Read and validate versions, database IDs, names and the ID allocator.
+        load_database : Require a registered ID; validate schema, references and relative file paths.
+        save_root     : Validate and serialize the root, then publish through a temporary file.
+        save_database : Validate and serialize a database, then publish through a temporary file.
+        data_root     : Return the owned absolute root path; do not perform I/O.
+
+    errors:
+        Missing initial catalog or unknown database -> object_not_found.
+        Existing root during initialization -> object_exists; malformed catalog -> invalid_format.
+        Filesystem failures -> io_error; allocation failures propagate without reclassification.
+        Callers serialize writes. New database directories/data files must exist before saving.
+        Writes use exclusive temporary creation, checked write/close and same-directory rename.
+        Publication failures preserve the previous file; this is not a power-loss durability guarantee.
+*/
+
+catalog_store::catalog_store(std::filesystem::path data_root):data_lord(std::move(data_root))
+{
+    if(data_lord.empty())
+        throw db_error(error_code::invalid_argument,"empty data root");
+    catalog_call([&]{data_lord = std::filesystem::absolute(data_lord).lexically_normal();});
+}
+
+void catalog_store::init_meta()
+{
+    catalog_call([&]
+    {
+        path meta_json = data_lord / "engine.meta.json";
+        auto status = std::filesystem::symlink_status(meta_json);
+        if(std::filesystem::exists(status))
+            throw db_error(error_code::object_exists,"root catalog already exists");
+        std::filesystem::create_directories(data_lord);
+        path databases = checked_path(data_lord,"databases");
+        std::filesystem::create_directories(databases);
+        write_json(meta_json,put_schema(root_catalog{}));
+    });
+}
+
+root_catalog catalog_store::load_root() const
+{
+    return catalog_call([&]
+    {
+        path meta_json = checked_path(data_lord,"engine.meta.json");
+        root_catalog ret = get_schema<root_catalog>(read_json(meta_json,error_code::object_not_found));
+        check_root(ret);
+        return ret;
+    });
+}
+
+database_catalog catalog_store::load_database(database_id id) const
+{
+    return catalog_call([&]
+    {
+        root_catalog root = load_root();
+        auto found = std::find_if(root.databases.begin(),root.databases.end(),
+                                 [&](const auto& info){return info.id == id;});
+        if(found == root.databases.end())
+            throw db_error(error_code::object_not_found,"database ID is not registered");
+        path directory = checked_path(data_lord,path("databases") / std::to_string(id));
+        path file = checked_path(directory,"catalog.json");
+        database_catalog ret = get_schema<database_catalog>(read_json(file,error_code::invalid_format));
+        require_format(ret.id == id,"database catalog ID does not match its directory");
+        check_database(ret,directory);
+        return ret;
+    });
+}
+
+void catalog_store::save_root(const root_catalog& snapshot)
+{
+    catalog_call([&]
+    {
+        check_root(snapshot);
+        json j = put_schema(snapshot);
+        path file = checked_path(data_lord,"engine.meta.json");
+        write_json(file,j);
+    });
+}
+
+void catalog_store::save_database(const database_catalog& snapshot)
+{
+    catalog_call([&]
+    {
+        path directory = checked_path(data_lord,path("databases") / std::to_string(snapshot.id));
+        json j = put_schema(snapshot);
+        // Use the same decoding checks for in-memory snapshots before publication.
+        check_database(get_schema<database_catalog>(j),directory);
+        path file = checked_path(directory,"catalog.json");
+        write_json(file,j);
+    });
+}
+
+const std::filesystem::path& catalog_store::data_root() const noexcept
+{
+    return data_lord;
+}
+
+/*
+    CLASS : DATABASE MANAGER
+    docs:
+        Coordinate catalog publication, the current database and open heap registrations.
+        Borrow the store and both storage managers; all three must outlive this object.
+        Reuse one open-table registration per table and keep its address stable for leases.
+        This is an interface scaffold; database and table operations are not implemented yet.
+
+    methods:
+        create_database : Prepare a new ID-based directory and publish the root; do not select it.
+        use_database    : Prepare the target, reject active leases, close old tables and switch.
+        list_databases  : Return ID/name snapshots sorted by name, then ID; no selection required.
+        create_table    : Validate columns/defaults, initialize and close the heap, then publish schema.
+        describe_table  : Return a complete table-schema copy for the current database.
+        list_tables     : Return current-database ID/name snapshots in stable order.
+        open_table      : Reuse or prepare records and codec, check equal row sizes, return a lease.
+        drop_table      : Check references/leases, close resources, publish removal, then reclaim files.
+        drop_database   : Apply the same ordering; clear selection when dropping the current database.
+        current_database: Return the selected persistent ID, or nullopt when no database is selected.
+        close           : Close registered heaps through bpm; reject outstanding leases.
+
+    errors:
+        Missing selection -> no_database; duplicate/missing names or IDs -> object_exists/object_not_found.
+        Active leases -> resource_busy; unsupported index/constraint definitions -> feature_unsupported.
+        Mutating methods receive caller-owned statement_context and mark metadata_published after publication.
+        Publication and cleanup are separate phases; a cleanup error cannot undo a published catalog.
+*/
+
+
+// ---------- table_lease ----------
+
+/*
+    CLASS : TABLE LEASE
+    docs:
+        Borrow one registered open table from database_manager.
+        The manager owns schema, codec and records; it must outlive all leases.
+        Moving transfers one borrow; release and destruction only reduce the borrow count.
+        Active leases block DROP, database switching and explicit closure of the table.
+        These lifetime rules are the implementation contract; methods are not implemented yet.
+
+    methods:
+        records : Access the record_file used for CRUD and scans.
+        codec   : Access the row codec built from the effective column definitions.
+        schema  : Access the complete table definition while the lease remains valid.
+        valid   : Report whether this lease still owns a borrow.
+        release : Give up the borrow without closing files; repeated release is harmless.
+
+    errors:
+        Access through a released or moved lease -> invalid_argument.
+        Accessor references cannot outlive the lease; the manager closes files explicitly.
+*/
+
+
 }

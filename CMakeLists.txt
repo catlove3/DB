@@ -100,6 +100,17 @@ if(BUILD_TESTING)
     add_test(NAME unit_row_codec COMMAND unit_row_codec)
     set_tests_properties(unit_row_codec PROPERTIES TIMEOUT 30)
 
+    add_executable(unit_catalog tests/unit/test_catalog.cpp)
+    target_link_libraries(unit_catalog PRIVATE db_catalog nlohmann_json::nlohmann_json)
+    idbs_configure_target(unit_catalog)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_compile_definitions(unit_catalog PRIVATE IDBS_CATALOG_FAILURE_TESTS)
+        target_link_options(unit_catalog PRIVATE
+            -Wl,--wrap=pwrite -Wl,--wrap=close -Wl,--wrap=rename)
+    endif()
+    add_test(NAME unit_catalog COMMAND unit_catalog)
+    set_tests_properties(unit_catalog PROPERTIES TIMEOUT 30)
+
     find_package(Python3 COMPONENTS Interpreter QUIET)
     if(Python3_Interpreter_FOUND)
         add_test(
