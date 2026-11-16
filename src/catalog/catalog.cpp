@@ -30,6 +30,23 @@ struct database_manager::opened_table
     std::size_t lease_count = 0;
 };
 
+void statement_context::set_state(
+            statement_phase p,
+			std::uint64_t c,
+			std::optional<std::string> ip,
+			std::optional<std::size_t> il
+)
+{
+    phase = p;
+    completed_rows = c;
+    input_path = ip;
+    input_line = il;
+}
+
+
+
+
+
 // ---------- Catalog serialization and filesystem helpers ----------
 namespace
 {
@@ -37,24 +54,6 @@ namespace
     {
         if(!condition)
             throw db_error(error_code::invalid_format,message);
-    }
-
-    // Convert only JSON/filesystem errors. Allocation failures must propagate.
-    template<class F>
-    auto catalog_call(F&& operation) -> decltype(operation())
-    {
-        try
-        {
-            return operation();
-        }
-        catch(const json::exception& error)
-        {
-            throw db_error(error_code::invalid_format,error.what());
-        }
-        catch(const std::filesystem::filesystem_error& error)
-        {
-            throw db_error(error_code::io_error,error.what());
-        }
     }
 
     template<class T>
@@ -73,11 +72,11 @@ namespace
         require_format(j.is_number_integer(),"INT default must be an integer");
         if(j.is_number_unsigned())
         {
-            auto number = j.get<std::uint64_t>();
+            std::uint64_t number = j.get<std::uint64_t>();
             require_format(number <= std::numeric_limits<std::int32_t>::max(),"INT default is out of range");
             return static_cast<std::int32_t>(number);
         }
-        auto number = j.get<std::int64_t>();
+        std::int64_t number = j.get<std::int64_t>();
         require_format(number >= std::numeric_limits<std::int32_t>::min() &&
                        number <= std::numeric_limits<std::int32_t>::max(),"INT default is out of range");
         return static_cast<std::int32_t>(number);
@@ -92,7 +91,7 @@ namespace
     T get_enum(const json& j,std::initializer_list<std::pair<const char*,T>> names)
     {
         std::string name = j.get<std::string>();
-        for(const auto& entry : names)
+        for(const std::pair<const char*,T>& entry : names)
             if(name == entry.first)
                 return entry.second;
         throw db_error(error_code::invalid_format,"unknown catalog enum value: " + name);
@@ -345,13 +344,13 @@ namespace
         j["record_format_version"] = table.record_format_version;
         j["heap_path"] = table.heap_path.generic_string();
         j["columns"] = json::array();
-        for(const auto& column : table.columns)
+        for(const column_schema& column : table.columns)
             j["columns"].push_back(put_schema(column));
         j["indexes"] = json::array();
-        for(const auto& index : table.indexes)
+        for(const index_schema& index : table.indexes)
             j["indexes"].push_back(put_schema(index));
         j["foreign_keys"] = json::array();
-        for(const auto& key : table.foreign_keys)
+        for(const foreign_key_schema& key : table.foreign_keys)
             j["foreign_keys"].push_back(put_schema(key));
         j["primary_key"] = table.primary_key?put_schema(*table.primary_key):json(nullptr);
         return j;
@@ -363,7 +362,7 @@ namespace
         j["format_version"] = root.format_version;
         j["next_database_id"] = root.next_database_id;
         j["databases"] = json::array();
-        for(const auto& info : root.databases)
+        for(const database_info& info : root.databases)
             j["databases"].push_back({{"id",info.id},{"name",info.name}});
         return j;
     }
@@ -375,7 +374,7 @@ namespace
         j["id"] = database.id;
         j["next_object_id"] = database.next_object_id;
         j["tables"] = json::array();
-        for(const auto& table : database.tables)
+        for(const table_schema& table : database.tables)
             j["tables"].push_back(put_schema(table));
         return j;
     }
@@ -386,7 +385,7 @@ namespace
         require_format(root.next_database_id != 0,"invalid next database ID");
         std::set<database_id> ids;
         std::set<std::string> names;
-        for(const auto& info : root.databases)
+        for(const database_info& info : root.databases)
         {
             check_name(info.name);
             require_format(info.id != 0 && info.id < root.next_database_id,"invalid database ID allocator");
@@ -401,11 +400,12 @@ namespace
         require_format(!relative.empty() && !relative.is_absolute() && !relative.has_root_path(),
                        "catalog path must be relative");
         require_format(relative.native().find('\0') == std::string::npos,"NUL in catalog path");
-        for(const auto& part : relative)
+        for(const path& part : relative)
             require_format(part != ".." && part != ".","invalid catalog path component");
         path root = std::filesystem::weakly_canonical(base);
         path resolved = std::filesystem::weakly_canonical(base / relative);
-        auto match = std::mismatch(root.begin(),root.end(),resolved.begin(),resolved.end());
+        std::pair<path::iterator,path::iterator> match =
+            std::mismatch(root.begin(),root.end(),resolved.begin(),resolved.end());
         require_format(match.first == root.end() && match.second != resolved.end(),
                        "catalog path escapes its owning directory");
         return resolved;
@@ -417,8 +417,9 @@ namespace
         std::set<column_id> seen;
         for(column_id id : columns)
         {
-            auto found = std::find_if(table.columns.begin(),table.columns.end(),
-                                     [&](const auto& column){return column.id == id;});
+            std::vector<column_schema>::const_iterator found =
+                std::find_if(table.columns.begin(),table.columns.end(),
+                             [&](const column_schema& column){return column.id == id;});
             require_format(found != table.columns.end() && seen.insert(id).second,
                            "unknown or duplicate column in key");
         }
@@ -427,48 +428,52 @@ namespace
     const index_schema& check_index(const table_schema& table,index_id id,
                                    const std::vector<column_id>& columns,index_origin origin)
     {
-        auto found = std::find_if(table.indexes.begin(),table.indexes.end(),
-                                 [&](const auto& index){return index.id == id;});
+        std::vector<index_schema>::const_iterator found =
+            std::find_if(table.indexes.begin(),table.indexes.end(),
+                         [&](const index_schema& index){return index.id == id;});
         require_format(found != table.indexes.end(),"constraint references a missing index");
         require_format(found->columns == columns && found->origin == origin && found->state == index_state::ready,
                        "constraint index definition does not match");
         return *found;
     }
 
+    void add_id(std::set<std::uint64_t>& ids,std::uint64_t id,std::uint64_t next_object_id)
+    {
+        require_format(id != 0 && id < next_object_id && ids.insert(id).second,
+                       "invalid or duplicate object ID");
+    }
+
+    void add_file(std::set<path>& files,const path& directory,const path& relative)
+    {
+        path resolved = checked_path(directory,relative);
+        require_format(files.insert(resolved).second,"duplicate catalog file path");
+        require_format(std::filesystem::is_regular_file(resolved),"registered data file is missing or not regular");
+    }
+
     void check_database(const database_catalog& database,const path& directory)
     {
         require_format(database.format_version == catalog_format_version,"unsupported database catalog version");
-        require_format(database.id != 0 && database.next_object_id != 0,"invalid database ID or allocator");
+        require_format(database.id != 0 && database.id != invalid_database_id && database.next_object_id != 0,
+                       "invalid database ID or allocator");
         std::set<std::uint64_t> ids;
         std::set<std::string> table_names;
         std::set<path> files;
-        auto add_id = [&](std::uint64_t id)
-        {
-            require_format(id != 0 && id < database.next_object_id && ids.insert(id).second,
-                           "invalid or duplicate object ID");
-        };
-        auto add_file = [&](const path& relative)
-        {
-            path resolved = checked_path(directory,relative);
-            require_format(files.insert(resolved).second,"duplicate catalog file path");
-            require_format(std::filesystem::is_regular_file(resolved),"registered data file is missing or not regular");
-        };
 
-        for(const auto& table : database.tables)
+        for(const table_schema& table : database.tables)
         {
-            add_id(table.id);
+            add_id(ids,table.id,database.next_object_id);
             check_name(table.name);
             require_format(table_names.insert(table.name).second,"duplicate table name");
             require_format(table.record_format_version == 1,"unsupported record format version");
-            add_file(table.heap_path);
+            add_file(files,directory,table.heap_path);
             std::set<column_id> column_ids;
             std::set<std::string> column_names;
             std::vector<column_spec> columns;
             for(std::size_t i = 0;i < table.columns.size();++i)
             {
-                const auto& column = table.columns[i];
+                const column_schema& column = table.columns[i];
                 check_name(column.name);
-                require_format(column.id != 0 && column_ids.insert(column.id).second &&
+                require_format(column.id != 0 && column.id != invalid_column_id && column_ids.insert(column.id).second &&
                                column_names.insert(column.name).second,"invalid or duplicate column");
                 require_format(column.ordinal == i,"column ordinal does not match its position");
                 bool nullable = column.declared_nullable;
@@ -506,43 +511,46 @@ namespace
                 throw db_error(error_code::invalid_format,error.what());
             }
             std::set<std::string> index_names;
-            for(const auto& index : table.indexes)
+            for(const index_schema& index : table.indexes)
             {
-                add_id(index.id);
+                add_id(ids,index.id,database.next_object_id);
                 check_name(index.name);
                 require_format(index_names.insert(index.name).second,"duplicate index name");
                 check_columns(table,index.columns);
-                add_file(index.file_path);
+                add_file(files,directory,index.file_path);
             }
             std::set<std::string> constraint_names;
             if(table.primary_key)
             {
-                const auto& key = *table.primary_key;
-                add_id(key.id);
+                const primary_key_schema& key = *table.primary_key;
+                add_id(ids,key.id,database.next_object_id);
                 check_name(key.name);
                 constraint_names.insert(key.name);
                 check_columns(table,key.columns);
                 check_index(table,key.index,key.columns,index_origin::primary_key);
             }
-            for(const auto& key : table.foreign_keys)
+            for(const foreign_key_schema& key : table.foreign_keys)
             {
-                add_id(key.id);
+                add_id(ids,key.id,database.next_object_id);
                 check_name(key.name);
                 require_format(constraint_names.insert(key.name).second,"duplicate constraint name");
                 check_columns(table,key.child_columns);
                 check_index(table,key.child_index,key.child_columns,index_origin::foreign_key);
-                auto parent = std::find_if(database.tables.begin(),database.tables.end(),
-                                          [&](const auto& item){return item.id == key.parent_table;});
+                std::vector<table_schema>::const_iterator parent =
+                    std::find_if(database.tables.begin(),database.tables.end(),
+                                 [&](const table_schema& item){return item.id == key.parent_table;});
                 require_format(parent != database.tables.end(),"foreign key references a missing table");
                 check_columns(*parent,key.parent_columns);
                 require_format(parent->primary_key && parent->primary_key->columns == key.parent_columns &&
                                key.child_columns.size() == key.parent_columns.size(),"foreign key must reference the parent primary key");
                 for(std::size_t i = 0;i < key.child_columns.size();++i)
                 {
-                    auto child_column = std::find_if(table.columns.begin(),table.columns.end(),
-                        [&](const auto& column){return column.id == key.child_columns[i];});
-                    auto parent_column = std::find_if(parent->columns.begin(),parent->columns.end(),
-                        [&](const auto& column){return column.id == key.parent_columns[i];});
+                    std::vector<column_schema>::const_iterator child_column =
+                        std::find_if(table.columns.begin(),table.columns.end(),
+                                     [&](const column_schema& column){return column.id == key.child_columns[i];});
+                    std::vector<column_schema>::const_iterator parent_column =
+                        std::find_if(parent->columns.begin(),parent->columns.end(),
+                                     [&](const column_schema& column){return column.id == key.parent_columns[i];});
                     require_format(child_column->type == parent_column->type && child_column->max_length == parent_column->max_length,
                                    "foreign key column types do not match");
                 }
@@ -558,19 +566,8 @@ namespace
         std::ifstream in(file);
         if(!in)
             throw db_error(error_code::io_error,"failed to open catalog file");
-        try
-        {
-            json j = json::parse(in);
-            if(in.bad())
-                throw db_error(error_code::io_error,"failed to read catalog file");
-            return j;
-        }
-        catch(const json::exception&)
-        {
-            if(in.bad())
-                throw db_error(error_code::io_error,"failed to read catalog file");
-            throw;
-        }
+        in.exceptions(std::ios::badbit);
+        return json::parse(in);
     }
 
     // The caller serializes writers. A successful rename is the publication point.
@@ -612,6 +609,236 @@ namespace
             throw;
         }
     }
+
+
+
+    void check_definition_name(const std::string& name)
+    {
+        if(name.empty() || name.find('\0') != std::string::npos)
+            throw db_error(error_code::invalid_argument,"invalid schema name");
+    }
+
+    std::uint64_t allocate_object_id(std::uint64_t& next_object_id)
+    {
+        if(next_object_id == 0)
+            throw db_error(error_code::invalid_argument,"invalid object ID allocator");
+        if(next_object_id == std::numeric_limits<std::uint64_t>::max())
+            throw db_error(error_code::resource_limit,"object IDs are exhausted");
+        return next_object_id++;
+    }
+
+    std::vector<column_schema> from_definition(const std::vector<column_definition>& its)
+    {
+        if(its.empty())
+            throw db_error(error_code::invalid_argument,"table must contain columns");
+        if(its.size() >= invalid_column_id)
+            throw db_error(error_code::resource_limit,"column IDs are exhausted");
+        std::vector<column_schema> new_columns;
+        new_columns.reserve(its.size());
+        std::set<std::string> names;
+        for(std::size_t i = 0;i < its.size();++i)
+        {
+            column_schema new_column;
+            const column_definition & it = its[i];
+            check_definition_name(it.name);
+            if(!names.insert(it.name).second)
+                throw db_error(error_code::object_exists,"duplicate column name");
+            if(!it.has_default && !std::holds_alternative<std::monostate>(it.default_value))
+                throw db_error(error_code::invalid_argument,"default value without DEFAULT");
+            new_column.declared_nullable = it.nullable;
+            new_column.default_value = it.default_value;
+            new_column.has_default = it.has_default;
+            new_column.id = static_cast<column_id>(i + 1);
+            new_column.ordinal = static_cast<std::uint32_t>(i);
+            new_column.max_length = it.max_length;
+            new_column.type = it.type;
+            new_column.name = it.name;
+
+            new_columns.push_back(std::move(new_column));
+        }
+
+        return new_columns;
+    }
+
+    const column_schema& find_column(const table_schema& table,const std::string& name)
+    {
+        for(const column_schema& column : table.columns)
+            if(column.name == name)
+                return column;
+        throw db_error(error_code::object_not_found,"column does not exist: " + name);
+    }
+
+    std::vector<column_id> resolve_columns(const table_schema& table,const std::vector<std::string>& names)
+    {
+        if(names.empty())
+            throw db_error(error_code::invalid_argument,"empty constraint key");
+        std::vector<column_id> columns;
+        columns.reserve(names.size());
+        std::set<column_id> seen;
+        for(const std::string& name : names)
+        {
+            column_id id = find_column(table,name).id;
+            if(!seen.insert(id).second)
+                throw db_error(error_code::invalid_argument,"duplicate column in constraint key");
+            columns.push_back(id);
+        }
+        return columns;
+    }
+
+    primary_key_schema from_definition(const primary_key_definition& it,const table_schema& table,
+                                       constraint_id id,index_id index)
+    {
+        primary_key_schema key;
+        key.id = id;
+        key.name = it.name.value_or("pk_" + std::to_string(id));
+        check_definition_name(key.name);
+        key.columns = resolve_columns(table,it.columns);
+        key.index = index;
+        return key;
+    }
+
+    foreign_key_schema from_definition(
+        const foreign_key_definition& it,
+        const table_schema& child,
+        const database_catalog& database,
+        constraint_id id,
+        index_id child_index
+    )
+    {
+        foreign_key_schema key;
+        key.id = id;
+        key.name = it.name.value_or("fk_" + std::to_string(id));
+        check_definition_name(key.name);
+        key.child_index = child_index;
+        key.child_columns = resolve_columns(child,it.child_columns);
+
+        const table_schema* parent = nullptr;
+        if(it.parent_table == child.name)
+            parent = &child;
+        else
+        {
+            for(const table_schema& table : database.tables)
+            {
+                if(table.name == it.parent_table)
+                {
+                    parent = &table;
+                    break;
+                }
+            }
+        }
+        if(parent == nullptr)
+            throw db_error(error_code::object_not_found,"foreign key parent table does not exist");
+        key.parent_table = parent->id;
+        key.parent_columns = resolve_columns(*parent,it.parent_columns);
+        if(!parent->primary_key || parent->primary_key->columns != key.parent_columns ||
+           key.child_columns.size() != key.parent_columns.size())
+            throw db_error(error_code::foreign_key_violation,"foreign key must reference the parent primary key");
+
+        for(std::size_t i = 0;i < it.child_columns.size();++i)
+        {
+            const column_schema& child_column = find_column(child,it.child_columns[i]);
+            const column_schema& parent_column = find_column(*parent,it.parent_columns[i]);
+            if(child_column.type != parent_column.type || child_column.max_length != parent_column.max_length)
+                throw db_error(error_code::foreign_key_violation,"foreign key column types do not match");
+        }
+        return key;
+    }
+
+    index_schema make_constraint_index(index_id id,const std::vector<column_id>& columns,index_origin origin)
+    {
+        index_schema index;
+        index.id = id;
+        index.name = "idx_" + std::to_string(id);
+        index.columns = columns;
+        index.origin = origin;
+        index.state = index_state::building;
+        index.file_path = path("indexes") / (std::to_string(id) + ".bpt");
+        return index;
+    }
+
+    std::vector<column_spec> column_specs(const table_schema& table)
+    {
+        std::vector<column_spec> columns;
+        columns.reserve(table.columns.size());
+        for(const column_schema& column : table.columns)
+        {
+            bool nullable = column.declared_nullable;
+            if(table.primary_key)
+                for(column_id id : table.primary_key->columns)
+                    if(id == column.id)
+                        nullable = false;
+            columns.push_back({column.type,column.max_length,nullable});
+        }
+        return columns;
+    }
+}
+
+/*
+    FUNCTION : FROM DEFINITION
+    docs:
+        Build one table schema from a CREATE TABLE request without performing file I/O.
+        Copy column definitions, assign local column IDs and resolve constraint names to IDs.
+        Allocate distinct table, constraint and supporting-index IDs from one local counter.
+        Resolve self-references against the new table after its primary key is defined.
+        Validate key order, column types, defaults and the effective NOT NULL rule for primary keys.
+
+    result:
+        Return the schema and advance database.next_object_id only after all checks succeed.
+        The caller appends the returned schema to its database snapshot.
+        Supporting indexes remain building; their files and enforcement are not created here.
+
+    errors:
+        Missing referenced names -> object_not_found; duplicate names -> object_exists.
+        Invalid definitions -> invalid_argument; incompatible foreign keys -> foreign_key_violation.
+        ID exhaustion -> resource_limit; row_codec reports type, NULL and size errors directly.
+        Failure leaves the supplied database unchanged.
+*/
+table_schema from_definition(const create_table_request& request,database_catalog& database)
+{
+    check_definition_name(request.name);
+    for(const table_schema& table : database.tables)
+        if(table.name == request.name)
+            throw db_error(error_code::object_exists,"table name already exists");
+
+    std::uint64_t next_object_id = database.next_object_id;
+    table_schema table;
+    table.id = allocate_object_id(next_object_id);
+    table.name = request.name;
+    table.heap_path = path("tables") / (std::to_string(table.id) + ".heap");
+    table.columns = from_definition(request.columns);
+    std::set<std::string> constraint_names;
+    if(request.primary_key)
+    {
+        constraint_id id = allocate_object_id(next_object_id);
+        index_id index = allocate_object_id(next_object_id);
+        table.primary_key = from_definition(*request.primary_key,table,id,index);
+        constraint_names.insert(table.primary_key->name);
+        table.indexes.push_back(make_constraint_index(index,table.primary_key->columns,index_origin::primary_key));
+    }
+    table.foreign_keys.reserve(request.foreign_keys.size());
+    for(const foreign_key_definition& definition : request.foreign_keys)
+    {
+        constraint_id id = allocate_object_id(next_object_id);
+        index_id index = allocate_object_id(next_object_id);
+        foreign_key_schema key = from_definition(definition,table,database,id,index);
+        if(!constraint_names.insert(key.name).second)
+            throw db_error(error_code::object_exists,"duplicate constraint name");
+        table.indexes.push_back(make_constraint_index(index,key.child_columns,index_origin::foreign_key));
+        table.foreign_keys.push_back(std::move(key));
+    }
+
+    std::vector<column_spec> columns = column_specs(table);
+    row_codec codec(columns);
+    for(std::size_t i = 0;i < table.columns.size();++i)
+    {
+        if(table.columns[i].has_default)
+        {
+            row_codec default_codec({columns[i]});
+            default_codec.encode({table.columns[i].default_value});
+        }
+    }
+    database.next_object_id = next_object_id;
+    return table;
 }
 
 /*
@@ -629,6 +856,160 @@ namespace
         JSON field names match schema members; enum values use explicit string names.
         Defaults contain type/value, and an absent primary key is JSON null.
 
+    json format:
+        engine.meta.json:
+        {
+            "format_version": 1,
+            "next_database_id": 2,
+            "databases":
+            [
+                {"id": 1, "name": "school"}
+            ]
+        }
+
+        databases/1/catalog.json:
+        {
+            "format_version": 1,
+            "id": 1,
+            "next_object_id": 7,
+            "tables":
+            [
+                {
+                    "id": 1,
+                    "name": "class",
+                    "record_format_version": 1,
+                    "heap_path": "tables/1.heap",
+                    "columns":
+                    [
+                        {
+                            "id": 1,
+                            "name": "id",
+                            "ordinal": 0,
+                            "type": "INT",
+                            "max_length": 0,
+                            "declared_nullable": false,
+                            "has_default": false,
+                            "default_value": {"type": "NULL", "value": null}
+                        }
+                    ],
+                    "indexes":
+                    [
+                        {
+                            "id": 3,
+                            "name": "pk_class_index",
+                            "columns": [1],
+                            "origin": "primary_key",
+                            "null_policy": "skip_nulls",
+                            "state": "ready",
+                            "file_path": "indexes/3.bpt"
+                        }
+                    ],
+                    "primary_key":
+                    {
+                        "id": 4,
+                        "name": "pk_class",
+                        "columns": [1],
+                        "index": 3
+                    },
+                    "foreign_keys": []
+                },
+                {
+                    "id": 2,
+                    "name": "student",
+                    "record_format_version": 1,
+                    "heap_path": "tables/2.heap",
+                    "columns":
+                    [
+                        {
+                            "id": 1,
+                            "name": "class_id",
+                            "ordinal": 0,
+                            "type": "INT",
+                            "max_length": 0,
+                            "declared_nullable": true,
+                            "has_default": true,
+                            "default_value": {"type": "NULL", "value": null}
+                        },
+                        {
+                            "id": 2,
+                            "name": "name",
+                            "ordinal": 1,
+                            "type": "VARCHAR",
+                            "max_length": 32,
+                            "declared_nullable": false,
+                            "has_default": true,
+                            "default_value": {"type": "VARCHAR", "value": ""}
+                        }
+                    ],
+                    "indexes":
+                    [
+                        {
+                            "id": 5,
+                            "name": "fk_class_index",
+                            "columns": [1],
+                            "origin": "foreign_key",
+                            "null_policy": "skip_nulls",
+                            "state": "ready",
+                            "file_path": "indexes/5.bpt"
+                        }
+                    ],
+                    "primary_key": null,
+                    "foreign_keys":
+                    [
+                        {
+                            "id": 6,
+                            "name": "fk_student_class",
+                            "child_columns": [1],
+                            "parent_table": 1,
+                            "parent_columns": [1],
+                            "child_index": 5
+                        }
+                    ]
+                }
+            ]
+        }
+
+    field rules:
+        format_version is the catalog format version; record_format_version describes heap records.
+        Both versions are currently 1. JSON object field order is not significant.
+        next_database_id is the next available database ID, not the database count.
+        next_object_id allocates table, index and constraint IDs within one database.
+        These object IDs share one namespace; column IDs are local to each table.
+        IDs start at 1; ordinal starts at 0 and must match the column's array position.
+        Each ID type reserves its maximum value as invalid; it is never an object's ID.
+        An allocator at its maximum is exhausted and must not be incremented.
+        ID gaps are allowed. Database and table arrays need not be sorted by ID.
+        An empty root has next_database_id = 1 and databases = [].
+        An empty database has its own id, next_object_id = 1 and tables = [].
+        The database name lives in engine.meta.json; the database catalog stores its ID.
+
+        Column type is "INT", "FLOAT" or "VARCHAR".
+        max_length is the VARCHAR payload limit in bytes; use 0 for INT and FLOAT.
+        declared_nullable preserves the column declaration; primary-key columns are effectively NOT NULL.
+        has_default = false means no DEFAULT clause, even though the writer emits a NULL placeholder.
+        has_default = true with {"type": "NULL", "value": null} means DEFAULT NULL.
+        Other default examples are {"type": "INT", "value": 18},
+        {"type": "FLOAT", "value": 1.5} and {"type": "VARCHAR", "value": "Alice"}.
+        The type tag preserves the db::value alternative; an empty string is different from NULL.
+        INT defaults fit int32_t; FLOAT defaults are finite doubles.
+        A default must match the column's type, effective nullability and length limit.
+        default_value may be omitted only when has_default is false; the writer always emits it.
+
+        Key/index column arrays contain column IDs, not names or zero-based ordinals.
+        Their order matters for composite keys. primary_key is an object or JSON null.
+        indexes and foreign_keys are arrays; use [] when there are no entries.
+        Index origin is "explicit_index", "primary_key", "foreign_key" or "unique".
+        Index null_policy is "skip_nulls"; state is "building" or "ready".
+        A primary key references its ready primary_key index through index.
+        A foreign key references its ready foreign_key index through child_index.
+        parent_table identifies a table in the same database; parent_columns must match its primary key.
+        Child and parent columns correspond by position and must have matching types and lengths.
+
+        heap_path and file_path are relative to the database directory, not the working directory.
+        Referenced files must already exist; serializing a schema does not create heap or index files.
+        The example documents persisted metadata, including index/constraint definitions;
+        it does not imply that the manager's index/constraint operations are implemented.
+
     methods:
         init_meta     : Create directories and an empty root catalog; reject an existing catalog.
         load_root     : Read and validate versions, database IDs, names and the ID allocator.
@@ -639,8 +1020,9 @@ namespace
 
     errors:
         Missing initial catalog or unknown database -> object_not_found.
-        Existing root during initialization -> object_exists; malformed catalog -> invalid_format.
-        Filesystem failures -> io_error; allocation failures propagate without reclassification.
+        Existing root during initialization -> object_exists; invalid database definitions -> invalid_format.
+        JSON, filesystem and standard-library exceptions propagate unchanged.
+        Failed stream opens and checked POSIX I/O operations report io_error.
         Callers serialize writes. New database directories/data files must exist before saving.
         Writes use exclusive temporary creation, checked write/close and same-directory rename.
         Publication failures preserve the previous file; this is not a power-loss durability guarantee.
@@ -650,75 +1032,61 @@ catalog_store::catalog_store(std::filesystem::path data_root):data_lord(std::mov
 {
     if(data_lord.empty())
         throw db_error(error_code::invalid_argument,"empty data root");
-    catalog_call([&]{data_lord = std::filesystem::absolute(data_lord).lexically_normal();});
+    data_lord = std::filesystem::absolute(data_lord).lexically_normal();
 }
 
 void catalog_store::init_meta()
 {
-    catalog_call([&]
-    {
-        path meta_json = data_lord / "engine.meta.json";
-        auto status = std::filesystem::symlink_status(meta_json);
-        if(std::filesystem::exists(status))
-            throw db_error(error_code::object_exists,"root catalog already exists");
-        std::filesystem::create_directories(data_lord);
-        path databases = checked_path(data_lord,"databases");
-        std::filesystem::create_directories(databases);
-        write_json(meta_json,put_schema(root_catalog{}));
-    });
+    path meta_json = data_lord / "engine.meta.json";
+    std::filesystem::file_status status = std::filesystem::symlink_status(meta_json);
+    if(std::filesystem::exists(status))
+        throw db_error(error_code::object_exists,"root catalog already exists");
+    std::filesystem::create_directories(data_lord);
+    path databases = checked_path(data_lord,"databases");
+    std::filesystem::create_directories(databases);
+    write_json(meta_json,put_schema(root_catalog{}));
 }
 
 root_catalog catalog_store::load_root() const
 {
-    return catalog_call([&]
-    {
-        path meta_json = checked_path(data_lord,"engine.meta.json");
-        root_catalog ret = get_schema<root_catalog>(read_json(meta_json,error_code::object_not_found));
-        check_root(ret);
-        return ret;
-    });
+    path meta_json = checked_path(data_lord,"engine.meta.json");
+    root_catalog ret = get_schema<root_catalog>(read_json(meta_json,error_code::object_not_found));
+    check_root(ret);
+    return ret;
 }
 
 database_catalog catalog_store::load_database(database_id id) const
 {
-    return catalog_call([&]
-    {
-        root_catalog root = load_root();
-        auto found = std::find_if(root.databases.begin(),root.databases.end(),
-                                 [&](const auto& info){return info.id == id;});
-        if(found == root.databases.end())
-            throw db_error(error_code::object_not_found,"database ID is not registered");
-        path directory = checked_path(data_lord,path("databases") / std::to_string(id));
-        path file = checked_path(directory,"catalog.json");
-        database_catalog ret = get_schema<database_catalog>(read_json(file,error_code::invalid_format));
-        require_format(ret.id == id,"database catalog ID does not match its directory");
-        check_database(ret,directory);
-        return ret;
-    });
+    root_catalog root = load_root();
+    std::vector<database_info>::const_iterator found =
+        std::find_if(root.databases.begin(),root.databases.end(),
+                     [&](const database_info& info){return info.id == id;});
+    if(found == root.databases.end())
+        throw db_error(error_code::object_not_found,"database ID is not registered");
+    path directory = checked_path(data_lord,path("databases") / std::to_string(id));
+    path file = checked_path(directory,"catalog.json");
+    database_catalog ret = get_schema<database_catalog>(read_json(file,error_code::invalid_format));
+    require_format(ret.id == id,"database catalog ID does not match its directory");
+    check_database(ret,directory);
+    return ret;
 }
 
 void catalog_store::save_root(const root_catalog& snapshot)
 {
-    catalog_call([&]
-    {
-        check_root(snapshot);
-        json j = put_schema(snapshot);
-        path file = checked_path(data_lord,"engine.meta.json");
-        write_json(file,j);
-    });
+    check_root(snapshot);
+    json j = put_schema(snapshot);
+    path file = checked_path(data_lord,"engine.meta.json");
+    write_json(file,j);
 }
 
 void catalog_store::save_database(const database_catalog& snapshot)
 {
-    catalog_call([&]
-    {
-        path directory = checked_path(data_lord,path("databases") / std::to_string(snapshot.id));
-        json j = put_schema(snapshot);
-        // Use the same decoding checks for in-memory snapshots before publication.
-        check_database(get_schema<database_catalog>(j),directory);
-        path file = checked_path(directory,"catalog.json");
-        write_json(file,j);
-    });
+    path directory = checked_path(data_lord,path("databases") / std::to_string(snapshot.id));
+    json j = put_schema(snapshot);
+    // Use the same decoding checks for in-memory snapshots before publication.
+    check_database(get_schema<database_catalog>(j),directory);
+    path file = checked_path(directory,"catalog.json");
+    write_json(file,j);
 }
 
 const std::filesystem::path& catalog_store::data_root() const noexcept
