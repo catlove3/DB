@@ -1100,7 +1100,8 @@ const std::filesystem::path& catalog_store::data_root() const noexcept
         Coordinate catalog publication, the current database and open heap registrations.
         Borrow the store and both storage managers; all three must outlive this object.
         Reuse one open-table registration per table and keep its address stable for leases.
-        This is an interface scaffold; database and table operations are not implemented yet.
+        Manage database/table lifetimes and unconstrained heap creation.
+        Constraint metadata can be converted, but constraint index creation/enforcement is not implemented.
 
     methods:
         create_database : Prepare a new ID-based directory and publish the root; do not select it.
@@ -1108,22 +1109,517 @@ const std::filesystem::path& catalog_store::data_root() const noexcept
         list_databases  : Return ID/name snapshots sorted by name, then ID; no selection required.
         create_table    : Validate columns/defaults, initialize and close the heap, then publish schema.
         describe_table  : Return a complete table-schema copy for the current database.
-        list_tables     : Return current-database ID/name snapshots in stable order.
+        list_tables     : Return current-database ID/name snapshots sorted by name, then ID.
         open_table      : Reuse or prepare records and codec, check equal row sizes, return a lease.
         drop_table      : Check references/leases, close resources, publish removal, then reclaim files.
         drop_database   : Apply the same ordering; clear selection when dropping the current database.
         current_database: Return the selected persistent ID, or nullopt when no database is selected.
-        close           : Close registered heaps through bpm; reject outstanding leases.
+        close           : Close registered heaps through bpm and clear selection; reject outstanding leases.
+
+    helpers:
+        find_database/find_table : Return an optional vector position; position 0 is a valid match.
+        require_database         : Borrow the selected snapshot or report no_database.
+        require_open_table       : Borrow an initialized registration or report object_not_found.
+        release_table            : Decrease the borrow count without closing or performing I/O.
+        close_table              : Flush/close an unused registration; retain a live handle on failure.
 
     errors:
         Missing selection -> no_database; duplicate/missing names or IDs -> object_exists/object_not_found.
         Active leases -> resource_busy; unsupported index/constraint definitions -> feature_unsupported.
         Mutating methods receive caller-owned statement_context and mark metadata_published after publication.
         Publication and cleanup are separate phases; a cleanup error cannot undo a published catalog.
+        Failed switching retains the old selection, though some unused tables may already be closed.
+        close() can be retried; after success the manager can select another database again.
+        The caller must release every lease and dependent scan before destroying the manager.
 */
 
 
-// ---------- table_lease ----------
+std::optional<std::size_t> database_manager::find_database(database_id id) const
+{
+    for(std::size_t i = 0;i < root_.databases.size();++i)
+        if(root_.databases[i].id == id)
+            return i;
+    return std::nullopt;
+}
+
+
+std::optional<std::size_t> database_manager::find_database(const std::string & name) const
+{
+    for(std::size_t i = 0;i < root_.databases.size();++i)
+        if(root_.databases[i].name == name)
+            return i;
+    return std::nullopt;
+}
+
+
+
+
+std::optional<std::size_t> database_manager::find_table(const create_table_request& request) const
+{
+    const database_catalog& database = require_database();
+    for(std::size_t i = 0;i < database.tables.size();++i)
+    {
+        if(database.tables[i].name == request.name)
+            return i;
+    }
+    return std::nullopt;
+}
+
+std::optional<std::size_t> database_manager::find_table(table_id id) const
+{
+    const database_catalog& database = require_database();
+    for(std::size_t i = 0;i < database.tables.size();++i)
+        if(database.tables[i].id == id)
+            return i;
+    return std::nullopt;
+}
+
+database_catalog& database_manager::require_database()
+{
+    if(!current_)
+        throw db_error(error_code::no_database,"no database is selected");
+    return *current_;
+}
+
+const database_catalog& database_manager::require_database() const
+{
+    if(!current_)
+        throw db_error(error_code::no_database,"no database is selected");
+    return *current_;
+}
+
+database_manager::opened_table& database_manager::require_open_table(table_id id)
+{
+    std::unordered_map<table_id,std::unique_ptr<opened_table>>::iterator found = open_tables_.find(id);
+    if(found == open_tables_.end() || !found->second->records)
+        throw db_error(error_code::object_not_found,"table is not open");
+    return *found->second;
+}
+
+const database_manager::opened_table& database_manager::require_open_table(table_id id) const
+{
+    std::unordered_map<table_id,std::unique_ptr<opened_table>>::const_iterator found = open_tables_.find(id);
+    if(found == open_tables_.end() || !found->second->records)
+        throw db_error(error_code::object_not_found,"table is not open");
+    return *found->second;
+}
+
+void database_manager::release_table(table_id id) noexcept
+{
+    std::unordered_map<table_id,std::unique_ptr<opened_table>>::iterator found = open_tables_.find(id);
+    if(found != open_tables_.end() && found->second->lease_count != 0)
+        --found->second->lease_count;
+}
+
+database_manager::database_manager(
+                                catalog_store& store,
+                                file_manager& fm,
+                                buffer_pool_manager& bpm
+                            ):
+                            store_(store),
+                            fm_(fm),
+                            bpm_(bpm),
+                            root_(store_.load_root()),
+                            current_(std::nullopt)
+{
+
+}
+
+
+database_manager::~database_manager() noexcept
+{
+    for(const std::pair<const table_id,std::unique_ptr<opened_table>>& it : open_tables_)
+    {
+        try
+        {
+            bpm_.close_file(it.second->fid);
+        }
+        catch(...)
+        {
+            std::fprintf(
+                stderr,
+                "[WARN] Failed to close file %llu during database manager destruction.\n",
+                (unsigned long long)(it.second->fid)
+            );
+        }
+    }
+}
+
+
+database_id database_manager::create_database(const std::string& name,statement_context& ctx)
+{
+    ctx.set_state(statement_phase::preparing,0,std::nullopt,std::nullopt);
+    if(name.empty() || name.find('\0') != std::string::npos)
+        throw db_error(error_code::invalid_argument,"invalid database name");
+
+    std::optional<std::size_t> position = find_database(name);
+    if(position)
+    {
+        throw db_error(
+            error_code::object_exists,
+            "attempting to create database with name that already exists"
+            );
+    }
+
+    database_id next_id = root_.next_database_id;
+    if(next_id == invalid_database_id)
+    {
+        throw db_error(
+            error_code::resource_limit,
+            "database IDs are exhausted"
+        );
+    }
+
+    root_catalog updated_root = root_;
+    updated_root.databases.push_back({next_id,name});
+    updated_root.next_database_id = next_id + 1;
+    database_catalog empty_catalog;
+    empty_catalog.id = next_id;
+    path directory = checked_path(store_.data_root(),path("databases") / std::to_string(next_id));
+    if(!std::filesystem::create_directory(directory))
+        throw db_error(error_code::object_exists,"database directory already exists");
+
+    try
+    {
+        std::filesystem::create_directory(directory / "tables");
+        std::filesystem::create_directory(directory / "indexes");
+        store_.save_database(empty_catalog);
+        store_.save_root(updated_root);
+    }
+    catch(...)
+    {
+        // Only remove the directory created by this unpublished operation.
+        std::error_code cleanup_error;
+        std::filesystem::remove_all(directory,cleanup_error);
+        if(cleanup_error)
+            std::fprintf(stderr,"[WARN] Failed to clean up unpublished database %llu.\n",
+                         static_cast<unsigned long long>(next_id));
+        throw;
+    }
+
+    ctx.phase = statement_phase::metadata_published;
+    root_ = std::move(updated_root);
+    return next_id;
+}
+
+void database_manager::drop_database(database_id id,statement_context& ctx)
+{
+    ctx.set_state(statement_phase::preparing,0,std::nullopt,std::nullopt);
+    root_catalog updated_root = root_;
+    std::optional<std::size_t> position = find_database(id);
+
+    if(!position)
+    {
+        throw db_error(
+            error_code::object_not_found,
+            "attempting to drop not-existing database"
+        );
+    }
+
+    path directory = checked_path(store_.data_root(),path("databases") / std::to_string(id));
+    updated_root.databases.erase(updated_root.databases.begin() + position.value());
+    bool dropping_current = current_ && current_->id == id;
+    if(dropping_current)
+    {
+        for(const std::pair<const table_id,std::unique_ptr<opened_table>>& it : open_tables_)
+            if(it.second->lease_count != 0)
+                throw db_error(error_code::resource_busy,"database still has active table leases");
+        while(!open_tables_.empty())
+            close_table(open_tables_.begin()->first);
+    }
+
+    // Publish removal before reclaiming files; a cleanup failure cannot undo it.
+    store_.save_root(updated_root);
+    ctx.phase = statement_phase::metadata_published;
+    root_ = std::move(updated_root);
+    if(dropping_current)
+        current_.reset();
+    std::filesystem::remove_all(directory);
+}
+
+void database_manager::close_table(table_id id)
+{
+    std::unordered_map<table_id,std::unique_ptr<opened_table>>::iterator found = open_tables_.find(id);
+    if(found == open_tables_.end())
+        throw db_error(error_code::object_not_found,"table is not open");
+    if(found->second->lease_count != 0)
+        throw db_error(error_code::resource_busy,"table still has active leases");
+
+    try
+    {
+        bpm_.close_file(found->second->fid);
+    }
+    catch(...)
+    {
+        // A system close can report failure after the handle has been removed.
+        // Keep the table for retry only while the file manager still owns it.
+        try
+        {
+            fm_.get_file(found->second->fid);
+        }
+        catch(const db_error& error)
+        {
+            if(error.code() == error_code::invalid_file_handle)
+                open_tables_.erase(found);
+        }
+        throw;
+    }
+    open_tables_.erase(found);
+}
+
+
+
+void database_manager::use_database(database_id id)
+{
+    if(!find_database(id))
+        throw db_error(
+            error_code::object_not_found,
+            "attempting to use not existing database"
+        );
+
+    if(current_ && current_->id == id)
+        return;
+
+    database_catalog tmp = store_.load_database(id);
+    for(const std::pair<const table_id,std::unique_ptr<opened_table>>& it : open_tables_)
+    {
+        if(it.second->lease_count != 0)
+            throw db_error(
+                error_code::resource_busy,
+                "database still has active table leases"
+            );
+    }
+    while(!open_tables_.empty())
+        close_table(open_tables_.begin()->first);
+
+    current_ = std::move(tmp);
+}
+
+
+std::vector<database_info> database_manager::list_databases() const
+{
+    std::vector<database_info> databases = root_.databases;
+    std::sort(databases.begin(),databases.end(),[](const database_info& left,const database_info& right)
+    {
+        if(left.name != right.name)
+            return left.name < right.name;
+        return left.id < right.id;
+    });
+    return databases;
+}
+
+std::optional<database_id> database_manager::current_database() const noexcept
+{
+    if(!current_)
+        return std::nullopt;
+    return current_.value().id;
+}
+
+table_id database_manager::create_table(const create_table_request& request,statement_context& ctx)
+{
+    ctx.set_state(statement_phase::preparing,0,std::nullopt,std::nullopt);
+    if(!current_)
+        throw db_error(
+            error_code::no_database,
+            "Can't create table when no database is used"
+        );
+
+    std::optional<std::size_t> found = find_table(request);
+    if(found != std::nullopt)
+        throw db_error(
+            error_code::object_exists,
+            "attempting to create tables that has already exists"
+        );
+
+    if(request.primary_key || !request.foreign_keys.empty())
+        throw db_error(error_code::feature_unsupported,"constraint indexes are not implemented yet");
+
+    database_catalog updated_database = *current_;
+    table_schema new_schema = from_definition(request,updated_database);
+    table_id new_table_id = new_schema.id;
+    row_codec codec(column_specs(new_schema));
+    path directory = checked_path(store_.data_root(),path("databases") / std::to_string(updated_database.id));
+    path file = checked_path(directory,new_schema.heap_path);
+    std::string filename = file.string();
+    updated_database.tables.push_back(std::move(new_schema));
+
+    std::filesystem::create_directories(file.parent_path());
+    fm_.create_file(filename);
+    std::optional<file_id> fid;
+    try
+    {
+        fid = fm_.open_file(filename);
+        record_file::initialize(fm_,bpm_,*fid,codec.record_size());
+        bpm_.close_file(*fid);
+        fid.reset();
+        store_.save_database(updated_database);
+    }
+    catch(...)
+    {
+        if(fid)
+        {
+            try
+            {
+                bpm_.close_file(*fid);
+            }
+            catch(const db_error& error)
+            {
+                // A failed system close may already have removed the handle.
+                if(error.code() != error_code::invalid_file_handle)
+                    std::fprintf(stderr,"[WARN] Failed to close unpublished table %llu.\n",
+                                 static_cast<unsigned long long>(new_table_id));
+            }
+            catch(...)
+            {
+                std::fprintf(stderr,"[WARN] Failed to close unpublished table %llu.\n",
+                             static_cast<unsigned long long>(new_table_id));
+            }
+        }
+        try
+        {
+            // remove_file refuses to unlink a file that is still registered as open.
+            fm_.remove_file(filename);
+        }
+        catch(...)
+        {
+            std::fprintf(stderr,"[WARN] Failed to remove unpublished table %llu.\n",
+                         static_cast<unsigned long long>(new_table_id));
+        }
+        throw;
+    }
+
+    ctx.phase = statement_phase::metadata_published;
+    current_ = std::move(updated_database);
+    return new_table_id;
+}
+
+table_schema database_manager::describe_table(table_id id) const
+{
+    std::optional<std::size_t> position = find_table(id);
+    if(!position)
+        throw db_error(error_code::object_not_found,"table does not exist");
+    return require_database().tables[*position];
+}
+
+std::vector<table_info> database_manager::list_tables() const
+{
+    const database_catalog& database = require_database();
+    std::vector<table_info> tables;
+    tables.reserve(database.tables.size());
+    for(const table_schema& table : database.tables)
+        tables.push_back({table.id,table.name});
+    std::sort(tables.begin(),tables.end(),[](const table_info& left,const table_info& right)
+    {
+        if(left.name != right.name)
+            return left.name < right.name;
+        return left.id < right.id;
+    });
+    return tables;
+}
+
+table_lease database_manager::open_table(table_id id)
+{
+    const database_catalog& database = require_database();
+    std::unordered_map<table_id,std::unique_ptr<opened_table>>::iterator found = open_tables_.find(id);
+    if(found != open_tables_.end())
+    {
+        if(found->second->records)
+        {
+            if(found->second->lease_count == std::numeric_limits<std::size_t>::max())
+                throw db_error(error_code::resource_limit,"table lease count is exhausted");
+            ++found->second->lease_count;
+            return table_lease(*this,id);
+        }
+        // Retry cleanup left by an earlier failed open before opening a fresh handle.
+        close_table(id);
+    }
+
+    std::unique_ptr<opened_table> table = std::make_unique<opened_table>();
+    table->schema = describe_table(id);
+    table->codec = std::make_unique<row_codec>(column_specs(table->schema));
+    path directory = checked_path(store_.data_root(),path("databases") / std::to_string(database.id));
+    std::string filename = checked_path(directory,table->schema.heap_path).string();
+
+    // Allocate the registry entry before acquiring the file; retain it if cleanup needs retry.
+    opened_table& opened = *table;
+    open_tables_.emplace(id,std::move(table));
+    bool file_opened = false;
+    try
+    {
+        opened.fid = fm_.open_file(filename);
+        file_opened = true;
+        opened.records = std::make_unique<record_file>(fm_,bpm_,opened.fid);
+        if(opened.records->record_size() != opened.codec->record_size())
+            throw db_error(error_code::invalid_format,"heap record size does not match table schema");
+        opened.lease_count = 1;
+    }
+    catch(...)
+    {
+        opened.records.reset();
+        if(file_opened)
+        {
+            try
+            {
+                close_table(id);
+            }
+            catch(...)
+            {
+                std::fprintf(stderr,"[WARN] Failed to close table %llu after opening failed.\n",
+                             static_cast<unsigned long long>(id));
+            }
+        }
+        else
+            open_tables_.erase(id);
+        throw;
+    }
+    return table_lease(*this,id);
+}
+
+void database_manager::drop_table(table_id id,statement_context& ctx)
+{
+    ctx.set_state(statement_phase::preparing,0,std::nullopt,std::nullopt);
+    const database_catalog& database = require_database();
+    std::optional<std::size_t> position = find_table(id);
+    if(!position)
+        throw db_error(error_code::object_not_found,"table does not exist");
+    for(const table_schema& table : database.tables)
+    {
+        if(table.id == id)
+            continue;
+        for(const foreign_key_schema& key : table.foreign_keys)
+            if(key.parent_table == id)
+                throw db_error(error_code::dependency_exists,"table is referenced by a foreign key");
+    }
+
+    const table_schema& table = database.tables[*position];
+    path directory = checked_path(store_.data_root(),path("databases") / std::to_string(database.id));
+    std::vector<std::string> files;
+    files.reserve(table.indexes.size() + 1);
+    files.push_back(checked_path(directory,table.heap_path).string());
+    for(const index_schema& index : table.indexes)
+        files.push_back(checked_path(directory,index.file_path).string());
+    database_catalog updated_database = database;
+    updated_database.tables.erase(updated_database.tables.begin() + *position);
+    if(open_tables_.find(id) != open_tables_.end())
+        close_table(id);
+
+    store_.save_database(updated_database);
+    ctx.phase = statement_phase::metadata_published;
+    current_ = std::move(updated_database);
+    for(const std::string& file : files)
+        fm_.remove_file(file);
+}
+
+void database_manager::close()
+{
+    // Check all borrows before closing any table, so a busy refusal changes nothing.
+    for(const std::pair<const table_id,std::unique_ptr<opened_table>>& it : open_tables_)
+        if(it.second->lease_count != 0)
+            throw db_error(error_code::resource_busy,"database still has active table leases");
+    while(!open_tables_.empty())
+        close_table(open_tables_.begin()->first);
+    current_.reset();
+}
 
 /*
     CLASS : TABLE LEASE
@@ -1132,7 +1628,7 @@ const std::filesystem::path& catalog_store::data_root() const noexcept
         The manager owns schema, codec and records; it must outlive all leases.
         Moving transfers one borrow; release and destruction only reduce the borrow count.
         Active leases block DROP, database switching and explicit closure of the table.
-        These lifetime rules are the implementation contract; methods are not implemented yet.
+        Lease access does not enforce primary/foreign keys or maintain indexes; execution layers own that work.
 
     methods:
         records : Access the record_file used for CRUD and scans.
@@ -1146,5 +1642,69 @@ const std::filesystem::path& catalog_store::data_root() const noexcept
         Accessor references cannot outlive the lease; the manager closes files explicitly.
 */
 
+table_lease::table_lease(database_manager& manager,table_id id) noexcept:manager_(&manager),table_(id)
+{
+}
+
+table_lease::~table_lease() noexcept
+{
+    release();
+}
+
+table_lease::table_lease(table_lease&& other) noexcept:manager_(other.manager_),table_(other.table_)
+{
+    other.manager_ = nullptr;
+    other.table_ = invalid_table_id;
+}
+
+table_lease& table_lease::operator=(table_lease&& other) noexcept
+{
+    if(this != &other)
+    {
+        release();
+        manager_ = other.manager_;
+        table_ = other.table_;
+        other.manager_ = nullptr;
+        other.table_ = invalid_table_id;
+    }
+    return *this;
+}
+
+record_file& table_lease::records() const
+{
+    if(!valid())
+        throw db_error(error_code::invalid_argument,"table lease has been released or moved");
+    return *manager_->require_open_table(table_).records;
+}
+
+const row_codec& table_lease::codec() const
+{
+    if(!valid())
+        throw db_error(error_code::invalid_argument,"table lease has been released or moved");
+    const database_manager& manager = *manager_;
+    return *manager.require_open_table(table_).codec;
+}
+
+const table_schema& table_lease::schema() const
+{
+    if(!valid())
+        throw db_error(error_code::invalid_argument,"table lease has been released or moved");
+    const database_manager& manager = *manager_;
+    return manager.require_open_table(table_).schema;
+}
+
+bool table_lease::valid() const noexcept
+{
+    return manager_ != nullptr;
+}
+
+void table_lease::release() noexcept
+{
+    if(!valid())
+        return;
+    manager_->release_table(table_);
+    manager_ = nullptr;
+    table_ = invalid_table_id;
+}
 
 }
