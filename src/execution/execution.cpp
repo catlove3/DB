@@ -1265,4 +1265,145 @@ bound_statement binder::bind(const statement& ast,const database_manager& catalo
 }
 
 
+/*
+    CLASS : SEQ SCAN / FILTER / PROJECTION EXECUTORS
+    docs:
+        schema is fixed before reading any row, including empty queries.
+        SeqScan borrows the manager, owns a lease/scan while open, and decodes records.
+        Filter/Projection own their children, predicates and projection information.
+        WHERE keeps only true; ordinary comparisons with NULL yield unknown.
+        next returns an independent row with no page guard held after return.
+        DML target collection keeps scan_item.id separately from this row-only API.
+
+    states:
+        Implement created -> opened -> exhausted and idempotent close.
+        open is allowed once; exhausted next stays nullopt; closed next is an error.
+        On failure close and discard the pipeline; never translate an error to EOF.
+
+    methods:
+        constructors : Own binding/projection data, validate non-null children and
+                       compute the fixed schema without scanning or opening tables.
+        schema       : Return a borrowed const reference valid until destruction;
+                       no allocation, I/O or exceptions.
+        open         : SeqScan acquires its lease/scan; wrappers open their child.
+        next         : Scan/decode, filter, or project one independently owned row.
+        close        : Release scans before leases; close children; never flush storage.
+        destructors  : Best-effort non-throwing resource release only.
+
+    implementation:
+        executor owns the common lifecycle. Derived do_* methods implement
+        scanning, predicate evaluation and projection; destructors call close().
+*/
+
+
+seq_scan_executor::seq_scan_executor(
+    database_manager& catalog,
+    bound_table table
+):  catalog_(catalog),
+    table_(std::move(table))
+{
+    columns_.reserve(table_.schema.columns.size());
+    for(const column_schema& column : table_.schema.columns)
+    {
+        columns_.push_back({
+            column.name,
+            column.type,
+            column_nullable(table_.schema, column)
+        });
+    }
+}
+
+
+seq_scan_executor::~seq_scan_executor()noexcept
+{
+    close();
+}
+
+
+const result_schema& seq_scan_executor::schema() const noexcept
+{
+    return columns_;
+}
+
+
+void executor::open()
+{
+    if(state_ != executor_state::created)
+        throw db_error(
+            error_code::internal_error,
+            "executor can only be opened once"
+        );
+
+    try
+    {
+        do_open();
+        state_ = executor_state::opened;
+    }
+    catch(...)
+    {
+        close();
+        throw;
+    }
+}
+
+std::optional<row> executor::next()
+{
+    if(state_ == executor_state::exhausted)
+        return std::nullopt;
+    if(state_ != executor_state::opened)
+        throw db_error(
+            error_code::internal_error,
+            "executor is not open"
+        );
+
+    try
+    {
+        std::optional<row> result = do_next();
+        if(!result)
+            state_ = executor_state::exhausted;
+        return result;
+    }
+    catch(...)
+    {
+        close();
+        throw;
+    }
+}
+
+void executor::close() noexcept
+{
+    if(state_ == executor_state::closed)
+        return;
+    state_ = executor_state::closed;
+    do_close();
+}
+
+void seq_scan_executor::do_open()
+{
+    std::optional<database_id> current = catalog_.current_database();
+    if(!current || table_.database != *current)
+        throw db_error(
+            error_code::no_database,
+            "scan executor requires its bound database to be selected"
+        );
+
+    lease_.emplace(catalog_.open_table(table_.schema.id));
+    scan_.emplace(lease_->records().scan());
+}
+
+void seq_scan_executor::do_close() noexcept
+{
+    scan_.reset();
+    lease_.reset();
+}
+
+std::optional<row> seq_scan_executor::do_next()
+{
+    std::optional<scan_item> next_ = scan_->next();
+    if(!next_)
+        return std::nullopt;
+    const row_codec & codec_ = lease_->codec();
+    return codec_.decode(next_->bytes);
+}
+
 }

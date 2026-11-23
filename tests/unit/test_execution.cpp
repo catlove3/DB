@@ -87,6 +87,443 @@ void parsed_literals_own_values()
     CHECK(std::get<std::string>(values[2]) == "hello");
     CHECK(std::holds_alternative<std::monostate>(values[3]));
 }
+struct binding_fixture
+{
+    std::filesystem::path path;
+    catalog_store store;
+    file_manager files;
+    buffer_pool_manager buffers;
+    std::unique_ptr<database_manager> catalog;
+
+    static std::filesystem::path make_temp()
+    {
+        std::string pattern = (std::filesystem::temp_directory_path() / "idbs_binding_XXXXXX").string();
+        char * directory = ::mkdtemp(pattern.data());
+        if(directory == nullptr)
+            throw std::runtime_error("mkdtemp failed");
+        return directory;
+    }
+
+    binding_fixture():path(make_temp()),store(path),buffers(files,4)
+    {
+        store.init_meta();
+        database_catalog database;
+        database.id = 1;
+        create_table_request request;
+        request.name = "t";
+        request.columns = {{"id",data_type::INT},{"v",data_type::INT},
+                           {"name",data_type::VARCHAR,16},{"score",data_type::FLOAT}};
+        request.primary_key = primary_key_definition{{"id"},"pk_t"};
+        database.tables.push_back(from_definition(request,database));
+        request.name = "u";
+        request.columns = {{"id",data_type::INT},{"tid",data_type::INT}};
+        request.primary_key = primary_key_definition{{"id"},"pk_u"};
+        request.foreign_keys = {foreign_key_definition{{"tid"},"t",{"id"},"fk_t"}};
+        database.tables.push_back(from_definition(request,database));
+        request.name = "q";
+        request.columns = {{"id",data_type::INT},{"name",data_type::VARCHAR,16},{"score",data_type::FLOAT}};
+        request.primary_key.reset();
+        request.foreign_keys.clear();
+        database.tables.push_back(from_definition(request,database));
+        index_schema index;
+        index.id = database.next_object_id++;
+        index.name = "idx_name";
+        index.columns = {database.tables[0].columns[2].id};
+        index.file_path = "indexes/" + std::to_string(index.id) + ".bpt";
+        database.tables[0].indexes.push_back(index);
+        std::filesystem::path directory = path / "databases/1";
+        std::filesystem::create_directories(directory / "tables");
+        std::filesystem::create_directories(directory / "indexes");
+        for(const table_schema& table : database.tables)
+        {
+            // Deliberately invalid record files: successful binding proves it
+            // never opens/decodes heap data, even for INSERT and ALTER.
+            std::ofstream(directory / table.heap_path).close();
+            for(const index_schema& item : table.indexes)
+                std::ofstream(directory / item.file_path).close();
+        }
+        for(table_schema& table : database.tables)
+            for(index_schema& item : table.indexes)
+                item.state = index_state::ready;
+        store.save_database(database);
+        root_catalog root = store.load_root();
+        root.databases.push_back({1,"school"});
+        root.next_database_id = 2;
+        store.save_root(root);
+        catalog = std::make_unique<database_manager>(store,files,buffers);
+    }
+
+    ~binding_fixture()
+    {
+        catalog.reset();
+        std::error_code ignored;
+        std::filesystem::remove_all(path,ignored);
+    }
+
+    bound_statement bind(const std::string& sql)
+    {
+        node_ptr<statement> ast = parser{}.parse_one(sql);
+        return binder{}.bind(*ast,*catalog);
+    }
+
+    void bad(const std::string& sql,error_code code)
+    {
+        try
+        {
+            (void)bind(sql);
+            throw std::runtime_error("expected binding error: " + sql);
+        }
+        catch(const db_error& error)
+        {
+            if(error.code() != code)
+                throw std::runtime_error(sql + ": " + error.what() + " (wrong error code)");
+            CHECK(error.context().line.has_value());
+            CHECK(error.context().column.has_value());
+        }
+    }
+};
+
+void statement_binding()
+{
+    binding_fixture fixture;
+    CHECK(std::holds_alternative<bound_create_database>(fixture.bind("CREATE DATABASE newdb;")));
+    CHECK(std::get<bound_drop_database>(fixture.bind("DROP DATABASE school;")).id == 1);
+    CHECK(std::get<bound_use_database>(fixture.bind("USE school;")).id == 1);
+    CHECK(!fixture.catalog->current_database()); // Binding USE does not execute it.
+    CHECK(std::holds_alternative<bound_show_databases>(fixture.bind("SHOW DATABASES;")));
+    CHECK(std::holds_alternative<bound_noop>(fixture.bind("NULL;")));
+    CHECK(std::holds_alternative<bound_noop>(fixture.bind("-- comment;")));
+    fixture.bad("SHOW TABLES;",error_code::no_database);
+    fixture.bad("SELECT * FROM t;",error_code::no_database);
+    fixture.bad("USE missing;",error_code::object_not_found);
+    fixture.bad("CREATE DATABASE school;",error_code::object_exists);
+    fixture.catalog->use_database(1);
+    database_catalog before = fixture.store.load_database(1);
+
+    CHECK(std::holds_alternative<bound_show_tables>(fixture.bind("SHOW TABLES;")));
+    CHECK(std::get<bound_show_indexes>(fixture.bind("SHOW INDEXES;")).tables.size() == 3);
+    CHECK(std::get<bound_describe_table>(fixture.bind("DESC t;")).table.schema.name == "t");
+    CHECK(std::holds_alternative<bound_drop_table>(fixture.bind("DROP TABLE q;")));
+    fixture.bad("DROP TABLE t;",error_code::dependency_exists);
+    fixture.bad("DESC missing;",error_code::object_not_found);
+
+    bound_select query = std::get<bound_select>(fixture.bind(
+        "SELECT t.name,u.id FROM t,u WHERE t.id = u.tid AND t.v <> 0 AND t.id < 10 "
+        "AND t.id <= 9 AND t.id > 0 AND t.id >= 1 AND t.v IS NULL AND t.score IS NOT NULL "
+        "AND t.name LIKE 'a%' AND t.id IN (1,2,NULL) ORDER BY t.name DESC LIMIT 10 OFFSET 2;"));
+    CHECK(query.tables.size() == 2 && query.where.size() == 10);
+    CHECK(query.columns[0].label == "name" && query.columns[1].label == "id");
+    CHECK(std::get<bound_column>(query.projection[1]).source_index == 1);
+    CHECK(query.order_by->direction == sort_direction::descending);
+    CHECK(query.limit->count == 10 && query.limit->offset == 2);
+    CHECK(std::get<bound_select>(fixture.bind("SELECT * FROM t,u;")).columns.size() == 6);
+    CHECK(std::get<bound_select>(fixture.bind("SELECT id,id FROM t ORDER BY id ASC;")).columns.size() == 2);
+    query = std::get<bound_select>(fixture.bind("SELECT COUNT(*),COUNT(v),AVG(v),SUM(v),MIN(name),MAX(score) FROM t;"));
+    CHECK(query.columns[0].type == data_type::INT && !query.columns[0].nullable);
+    CHECK(query.columns[2].type == data_type::FLOAT && query.columns[2].nullable);
+    CHECK(query.columns[4].type == data_type::VARCHAR);
+    CHECK(std::get<bound_select>(fixture.bind("SELECT v,COUNT(*) FROM t GROUP BY v ORDER BY v;")).group_by->ordinal == 1);
+    CHECK(std::get<bound_select>(fixture.bind("SELECT id FROM t LIMIT 18446744073709551615;")).limit->count == UINT64_MAX);
+
+    query = std::get<bound_select>(fixture.bind("SELECT id FROM t WHERE id IN (SELECT tid FROM u WHERE u.tid = t.id);"));
+    const bound_select& inner = *std::get<bound_subquery>(std::get<bound_in>(query.where[0]).right).query;
+    const bound_column& outer_column = std::get<bound_column>(std::get<bound_comparison>(inner.where[0]).right);
+    CHECK(outer_column.scope_depth == 1 && outer_column.ordinal == 0);
+    CHECK(std::get<bound_select>(fixture.bind("SELECT id FROM t WHERE id = (SELECT MAX(tid) FROM u);")).where.size() == 1);
+    fixture.bad("SELECT id FROM t,u;",error_code::ambiguous_column);
+    fixture.bad("SELECT missing FROM t;",error_code::object_not_found);
+    fixture.bad("SELECT q.id FROM t;",error_code::object_not_found);
+    fixture.bad("SELECT id FROM t WHERE id = NULL AND missing = 1;",error_code::object_not_found);
+    fixture.bad("SELECT id FROM t WHERE id = score;",error_code::type_mismatch);
+    fixture.bad("SELECT id FROM t WHERE id IN (1,'x');",error_code::type_mismatch);
+    fixture.bad("SELECT id FROM t WHERE id LIKE 'x';",error_code::type_mismatch);
+    fixture.bad("SELECT id FROM t WHERE id IN (SELECT id,tid FROM u);",error_code::invalid_argument);
+    fixture.bad("SELECT id FROM t WHERE id = (SELECT name FROM q);",error_code::type_mismatch);
+    fixture.bad("SELECT name,COUNT(*) FROM t;",error_code::invalid_argument);
+    fixture.bad("SELECT name,COUNT(*) FROM t GROUP BY id;",error_code::invalid_argument);
+    fixture.bad("SELECT COUNT(*) FROM t ORDER BY id;",error_code::invalid_argument);
+    fixture.bad("SELECT SUM(name) FROM t;",error_code::type_mismatch);
+    fixture.bad("SELECT id FROM t LIMIT 18446744073709551616;",error_code::value_out_of_range);
+    fixture.bad("SELECT id FROM t WHERE id IN (SELECT id FROM q,t WHERE t.missing = 1);",error_code::object_not_found);
+
+    bound_insert insert = std::get<bound_insert>(fixture.bind("INSERT INTO t VALUES (1,2,'a',3.0),(2,NULL,NULL,NULL);"));
+    CHECK(insert.rows.size() == 2 && std::get<std::string>(insert.rows[0][2]) == "a");
+    fixture.bad("INSERT INTO t VALUES (1,2,'a',3.0),(2,3,'b',4);",error_code::type_mismatch);
+    fixture.bad("INSERT INTO t VALUES (NULL,2,'a',3.0);",error_code::not_null_violation);
+    fixture.bad("INSERT INTO t VALUES (1);",error_code::invalid_argument);
+    fixture.bad("INSERT INTO t VALUES (1,2,'12345678901234567',3.0);",error_code::value_out_of_range);
+    CHECK(std::get<bound_update>(fixture.bind("UPDATE t SET name = 'b',v = NULL WHERE id = 1;")).assignments.size() == 2);
+    fixture.bad("UPDATE t SET id = 1,id = 2 WHERE id = 1;",error_code::invalid_argument);
+    fixture.bad("UPDATE t SET id = NULL WHERE id = 1;",error_code::not_null_violation);
+    CHECK(std::get<bound_delete>(fixture.bind("DELETE FROM t;")).where.empty());
+    CHECK(std::get<bound_delete>(fixture.bind("DELETE FROM t WHERE v IS NOT NULL;")).where.size() == 1);
+    bound_load load = std::get<bound_load>(fixture.bind("LOAD DATA INFILE '/no/such/file' INTO TABLE t FIELDS TERMINATED BY ',';"));
+    CHECK(load.input_path == "/no/such/file" && load.delimiter == ",");
+    fixture.bad("LOAD DATA INFILE 'x' INTO TABLE t FIELDS TERMINATED BY '';",error_code::invalid_argument);
+
+    bound_create_table table = std::get<bound_create_table>(fixture.bind(
+        "CREATE TABLE child (id INT NOT NULL DEFAULT 1, parent INT, name VARCHAR(8) DEFAULT '', "
+        "score FLOAT DEFAULT 2.5, PRIMARY KEY pk_child(id), FOREIGN KEY fk_parent(parent) REFERENCES t(id));"));
+    CHECK(table.primary_key->columns[0] == 0);
+    CHECK(table.foreign_keys[0].parent_table->schema.name == "t");
+    table = std::get<bound_create_table>(fixture.bind(
+        "CREATE TABLE tree (FOREIGN KEY(parent) REFERENCES tree(id), parent INT, PRIMARY KEY(id), id INT);"));
+    CHECK(table.foreign_keys[0].references_self && !table.foreign_keys[0].parent_table);
+    CHECK(std::holds_alternative<bound_create_table>(fixture.bind(
+        "CREATE TABLE anonymous_key (id INT, PRIMARY KEY(id), FOREIGN KEY pk_2(id) REFERENCES t(id));")));
+    fixture.bad("CREATE TABLE bad (id INT, PRIMARY KEY same(id), FOREIGN KEY same(id) REFERENCES t(id));",error_code::object_exists);
+    fixture.bad("CREATE TABLE bad (id INT, FOREIGN KEY same(id) REFERENCES t(id), FOREIGN KEY same(id) REFERENCES t(id));",error_code::object_exists);
+    fixture.bad("CREATE TABLE t (id INT);",error_code::object_exists);
+    fixture.bad("CREATE TABLE bad (id INT,id FLOAT);",error_code::invalid_argument);
+    fixture.bad("CREATE TABLE bad (name VARCHAR(4294967297));",error_code::value_out_of_range);
+    fixture.bad("CREATE TABLE bad (id INT NOT NULL DEFAULT NULL);",error_code::not_null_violation);
+    fixture.bad("CREATE TABLE bad (id INT DEFAULT NULL, PRIMARY KEY(id));",error_code::not_null_violation);
+    fixture.bad("CREATE TABLE bad (id INT, PRIMARY KEY(id), PRIMARY KEY(id));",error_code::primary_key_definition);
+    fixture.bad("CREATE TABLE bad (id INT, FOREIGN KEY(id) REFERENCES t(v));",error_code::foreign_key_violation);
+    fixture.bad("CREATE TABLE bad (id FLOAT, FOREIGN KEY(id) REFERENCES t(id));",error_code::foreign_key_violation);
+
+    CHECK(std::holds_alternative<bound_add_index>(fixture.bind("ALTER TABLE q ADD INDEX idx_q(id);")));
+    CHECK(std::holds_alternative<bound_add_index>(fixture.bind("ALTER TABLE q ADD INDEX(id);")));
+    CHECK(std::holds_alternative<bound_add_unique>(fixture.bind("ALTER TABLE q ADD UNIQUE uq_name(name);")));
+    CHECK(std::holds_alternative<bound_add_primary_key>(fixture.bind("ALTER TABLE q ADD CONSTRAINT pk_q PRIMARY KEY(id);")));
+    CHECK(std::holds_alternative<bound_add_foreign_key>(fixture.bind("ALTER TABLE q ADD CONSTRAINT fk_q FOREIGN KEY(id) REFERENCES t(id);")));
+    CHECK(std::holds_alternative<bound_drop_index>(fixture.bind("ALTER TABLE t DROP INDEX idx_name;")));
+    CHECK(std::holds_alternative<bound_drop_primary_key>(fixture.bind("ALTER TABLE u DROP PRIMARY KEY;")));
+    CHECK(std::holds_alternative<bound_drop_primary_key>(fixture.bind("ALTER TABLE u DROP PRIMARY KEY pk_u;")));
+    CHECK(std::holds_alternative<bound_drop_foreign_key>(fixture.bind("ALTER TABLE u DROP FOREIGN KEY fk_t;")));
+    fixture.bad("ALTER TABLE t ADD PRIMARY KEY(v);",error_code::primary_key_definition);
+    fixture.bad("ALTER TABLE q ADD INDEX(id,id);",error_code::invalid_argument);
+    fixture.bad("ALTER TABLE t ADD INDEX idx_name(id);",error_code::object_exists);
+    fixture.bad("ALTER TABLE t DROP PRIMARY KEY;",error_code::dependency_exists);
+    fixture.bad("ALTER TABLE t DROP INDEX missing;",error_code::object_not_found);
+    fixture.bad("ALTER TABLE u DROP FOREIGN KEY missing;",error_code::object_not_found);
+    try
+    {
+        (void)fixture.bind("SELECT id FROM t WHERE\n  missing = 1;");
+        CHECK(false);
+    }
+    catch(const db_error& error)
+    {
+        CHECK(error.code() == error_code::object_not_found);
+        CHECK(error.context().line == 2 && error.context().column == 3);
+    }
+    CHECK(fixture.catalog->current_database() == 1);
+    database_catalog after = fixture.store.load_database(1);
+    CHECK(after.next_object_id == before.next_object_id && after.tables.size() == before.tables.size());
+    for(const table_schema& item : after.tables)
+        CHECK(std::filesystem::file_size(fixture.path / "databases/1" / item.heap_path) == 0);
+}
+
+template<class F>
+void expect_scan_error(error_code code,F&& operation)
+{
+    try
+    {
+        operation();
+        throw std::runtime_error("expected scan error");
+    }
+    catch(const db_error& error)
+    {
+        CHECK(error.code() == code);
+    }
+}
+
+struct scan_fixture
+{
+    std::filesystem::path path;
+    catalog_store store;
+    file_manager files;
+    buffer_pool_manager buffers;
+    std::unique_ptr<database_manager> catalog;
+    database_id database;
+    table_id table;
+
+    scan_fixture():path(binding_fixture::make_temp()),store(path),buffers(files,3)
+    {
+        store.init_meta();
+        catalog = std::make_unique<database_manager>(store,files,buffers);
+        statement_context context;
+        database = catalog->create_database("scan_db",context);
+        catalog->use_database(database);
+        create_table_request request;
+        request.name = "items";
+        request.columns = {{"id",data_type::INT,0,false},
+                           {"name",data_type::VARCHAR,128},
+                           {"score",data_type::FLOAT}};
+        table = catalog->create_table(request,context);
+    }
+
+    ~scan_fixture()
+    {
+        catalog.reset();
+        std::error_code ignored;
+        std::filesystem::remove_all(path,ignored);
+    }
+
+    bound_table snapshot() const
+    {
+        return {database,catalog->describe_table(table)};
+    }
+};
+
+void seq_scan_lifecycle()
+{
+    scan_fixture fixture;
+    bound_table table = fixture.snapshot();
+    seq_scan_executor scan(*fixture.catalog,table);
+    const result_schema * schema = &scan.schema();
+    CHECK(schema->size() == 3);
+    CHECK((*schema)[0].label == "id" && !(*schema)[0].nullable);
+    CHECK((*schema)[1].label == "name" && (*schema)[1].nullable);
+    CHECK((*schema)[2].type == data_type::FLOAT);
+    expect_scan_error(error_code::internal_error,[&]{(void)scan.next();});
+    scan.open();
+    expect_scan_error(error_code::internal_error,[&]{scan.open();});
+    expect_scan_error(error_code::resource_busy,[&]{fixture.catalog->close();});
+    CHECK(!scan.next());
+    CHECK(!scan.next());
+    expect_scan_error(error_code::internal_error,[&]{scan.open();});
+    scan.close();
+    scan.close();
+    CHECK(&scan.schema() == schema && schema->size() == 3);
+    expect_scan_error(error_code::internal_error,[&]{(void)scan.next();});
+    expect_scan_error(error_code::internal_error,[&]{scan.open();});
+
+    seq_scan_executor unopened(*fixture.catalog,table);
+    unopened.close();
+    unopened.close();
+    expect_scan_error(error_code::internal_error,[&]{unopened.open();});
+    fixture.catalog->close(); // No lease remains, even though scan objects survive.
+
+    seq_scan_executor no_database(*fixture.catalog,table);
+    expect_scan_error(error_code::no_database,[&]{no_database.open();});
+    fixture.catalog->use_database(fixture.database);
+    expect_scan_error(error_code::internal_error,[&]{no_database.open();});
+    expect_scan_error(error_code::internal_error,[&]{(void)no_database.next();});
+
+    table.schema.id = invalid_table_id;
+    seq_scan_executor missing(*fixture.catalog,table);
+    expect_scan_error(error_code::object_not_found,[&]{missing.open();});
+    expect_scan_error(error_code::internal_error,[&]{(void)missing.next();});
+    fixture.catalog->close();
+
+    statement_context context;
+    database_id other = fixture.catalog->create_database("other",context);
+    fixture.catalog->use_database(other);
+    table.schema.id = fixture.table;
+    seq_scan_executor wrong_database(*fixture.catalog,table);
+    expect_scan_error(error_code::no_database,[&]{wrong_database.open();});
+    fixture.catalog->close();
+}
+
+void seq_scan_rows_and_cleanup()
+{
+    scan_fixture fixture;
+    {
+        table_lease lease = fixture.catalog->open_table(fixture.table);
+        for(std::int32_t i = 0;i < 300;++i)
+        {
+            row values{value{i},value{std::string("row_") + std::to_string(i)},value{double(i) + 0.5}};
+            if(i == 1)
+                values[1] = std::monostate{};
+            (void)lease.records().insert(lease.codec().encode(values));
+        }
+    }
+    bound_table table = fixture.snapshot();
+    {
+        seq_scan_executor scan(*fixture.catalog,table);
+        scan.open();
+        std::optional<row> first = scan.next();
+        CHECK(first && std::get<std::int32_t>((*first)[0]) == 0);
+        expect_scan_error(error_code::internal_error,[&]{scan.open();});
+        std::optional<row> second = scan.next();
+        CHECK(second && std::get<std::int32_t>((*second)[0]) == 1);
+        CHECK(std::holds_alternative<std::monostate>((*second)[1]));
+        for(std::int32_t i = 2;i < 300;++i)
+        {
+            std::optional<row> current = scan.next();
+            CHECK(current && std::get<std::int32_t>((*current)[0]) == i);
+            CHECK(std::get<double>((*current)[2]) == double(i) + 0.5);
+        }
+        CHECK(!scan.next() && !scan.next());
+        CHECK(std::get<std::string>((*first)[1]) == "row_0");
+        CHECK(std::get<double>((*first)[2]) == 0.5);
+        fixture.buffers.check_invariants();
+        // Deliberately omit close(): destructor must release the lease.
+    }
+    fixture.catalog->close();
+    fixture.catalog->use_database(fixture.database);
+    {
+        seq_scan_executor scan(*fixture.catalog,table);
+        scan.open();
+        CHECK(scan.next().has_value());
+        scan.close(); // Early close releases resources as well.
+    }
+    fixture.catalog->close();
+}
+
+void seq_scan_decode_failure()
+{
+    scan_fixture fixture;
+    {
+        table_lease lease = fixture.catalog->open_table(fixture.table);
+        record_bytes valid = lease.codec().encode({std::int32_t{1},std::string("ok"),2.5});
+        (void)lease.records().insert(valid);
+        record_bytes corrupt = valid;
+        corrupt[0] |= std::byte{0x80}; // Unused null-bitmap bit: invalid encoded row.
+        (void)lease.records().insert(corrupt);
+        (void)lease.records().insert(valid);
+    }
+    seq_scan_executor scan(*fixture.catalog,fixture.snapshot());
+    scan.open();
+    CHECK(scan.next().has_value());
+    expect_scan_error(error_code::invalid_format,[&]{(void)scan.next();});
+    // Failure must not look like EOF, or allow resuming after the bad row.
+    expect_scan_error(error_code::internal_error,[&]{(void)scan.next();});
+    expect_scan_error(error_code::internal_error,[&]{scan.open();});
+    fixture.catalog->close(); // Failure released its lease before destruction.
+    scan.close();
+}
+
+void seq_scan_read_failure()
+{
+    scan_fixture fixture;
+    {
+        table_lease lease = fixture.catalog->open_table(fixture.table);
+        (void)lease.records().insert(lease.codec().encode({std::int32_t{1},std::string("ok"),2.5}));
+    }
+    seq_scan_executor scan(*fixture.catalog,fixture.snapshot());
+    scan.open();
+    std::string path = (fixture.path / "pinned.db").string();
+    fixture.files.create_file(path);
+    file_id file = fixture.files.open_file(path);
+    std::vector<page_guard> guards;
+    for(std::size_t i = 0;i < fixture.buffers.frame_count();++i)
+        guards.push_back(fixture.buffers.new_page(file));
+    // All frames belong to another file and are pinned: record_scan::next fails.
+    expect_scan_error(error_code::buffer_exhausted,[&]{(void)scan.next();});
+    expect_scan_error(error_code::internal_error,[&]{(void)scan.next();});
+    fixture.catalog->close();
+    guards.clear();
+    fixture.buffers.close_file(file);
+    fixture.buffers.check_invariants();
+}
+
+void seq_scan_primary_key_schema()
+{
+    binding_fixture fixture;
+    fixture.catalog->use_database(1);
+    bound_select query = std::get<bound_select>(fixture.bind("SELECT * FROM t;"));
+    CHECK(query.tables[0].schema.columns[0].declared_nullable);
+    seq_scan_executor scan(*fixture.catalog,std::move(query.tables[0]));
+    CHECK(!scan.schema()[0].nullable); // Effective NOT NULL from primary key.
+    CHECK(scan.schema()[1].nullable);
+    // The placeholder heap is intentionally invalid. Schema needs no heap I/O.
+    expect_scan_error(error_code::invalid_format,[&]{scan.open();});
+    expect_scan_error(error_code::internal_error,[&]{(void)scan.next();});
+    fixture.catalog->close();
+}
+
 }
 
 int main()
@@ -95,6 +532,12 @@ int main()
     {
         literal_boundaries();
         parsed_literals_own_values();
+        statement_binding();
+        seq_scan_lifecycle();
+        seq_scan_rows_and_cleanup();
+        seq_scan_decode_failure();
+        seq_scan_read_failure();
+        seq_scan_primary_key_schema();
         std::cout << "execution binding, pipeline and mutation tests passed\n";
         return 0;
     }
