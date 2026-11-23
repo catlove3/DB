@@ -300,13 +300,12 @@ struct engine_options
 class engine
 {
 private:
+    struct runtime;
     engine_options options_;
     engine_state state_ = engine_state::closed;
-    // Add directory-lock/storage/catalog owners when implementing startup.
-    // Owners must be declared in dependency order; destruct in reverse order.
+    std::unique_ptr<runtime> runtime_;
 public:
-    // Planned: lock and load an existing catalog, then become ready.
-    // Declaration only; startup and filesystem access have not been implemented.
+    // Lock and load an existing catalog; initialization is a separate action.
     explicit engine(engine_options options);
     ~engine() noexcept;
     engine(const engine&) = delete;

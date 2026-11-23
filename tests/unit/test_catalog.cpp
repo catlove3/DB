@@ -499,7 +499,8 @@ namespace
             write_text(tmp.path / "databases/1/tables/payload.heap","data");
             manager.drop_database(first,ctx);
             CHECK(ctx.phase == statement_phase::metadata_published);
-            CHECK(!fs::exists(tmp.path / "databases/1"));
+            CHECK(read_text(tmp.path / "databases/1/tables/payload.heap") == "data");
+            CHECK(!fs::exists(tmp.path / "databases/1/catalog.json"));
             CHECK(store.load_database(second).id == second);
             CHECK(store.load_root().databases.size() == 1);
             CHECK(store.load_root().next_database_id == 3);
@@ -571,7 +572,8 @@ namespace
         manager.drop_database(1,ctx);
         CHECK(ctx.phase == statement_phase::metadata_published);
         CHECK(store.load_root().databases.empty());
-        CHECK(!fs::exists(directory));
+        CHECK(read_text(directory / "tables/sentinel") == "keep");
+        CHECK(!fs::exists(directory / "catalog.json"));
     }
 
     void test_database_id_exhaustion()

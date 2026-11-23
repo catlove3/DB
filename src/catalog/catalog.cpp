@@ -1343,6 +1343,21 @@ void database_manager::drop_database(database_id id,statement_context& ctx)
     }
 
     path directory = checked_path(store_.data_root(),path("databases") / std::to_string(id));
+    database_catalog snapshot = store_.load_database(id);
+    std::vector<path> files;
+    std::set<path> directories;
+    directories.insert(checked_path(directory,"tables"));
+    directories.insert(checked_path(directory,"indexes"));
+    for(const table_schema& table : snapshot.tables)
+    {
+        files.push_back(checked_path(directory,table.heap_path));
+        for(const index_schema& index : table.indexes)
+            files.push_back(checked_path(directory,index.file_path));
+    }
+    files.push_back(checked_path(directory,"catalog.json"));
+    for(const path& file : files)
+        for(path parent = file.parent_path();parent != directory;parent = parent.parent_path())
+            directories.insert(parent);
     updated_root.databases.erase(updated_root.databases.begin() + position.value());
     bool dropping_current = current_ && current_->id == id;
     if(dropping_current)
@@ -1360,7 +1375,13 @@ void database_manager::drop_database(database_id id,statement_context& ctx)
     root_ = std::move(updated_root);
     if(dropping_current)
         current_.reset();
-    std::filesystem::remove_all(directory);
+    for(const path& file : files)
+        fm_.remove_file(file.string());
+    for(std::set<path>::reverse_iterator it = directories.rbegin();it != directories.rend();++it)
+        if(std::filesystem::is_directory(*it) && std::filesystem::is_empty(*it))
+            std::filesystem::remove(*it);
+    if(std::filesystem::is_empty(directory))
+        std::filesystem::remove(directory);
 }
 
 void database_manager::close_table(table_id id)

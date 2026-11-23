@@ -4,6 +4,15 @@
 #include <limits>
 #include <algorithm>
 #include <utility>
+#include <db/storage/buffer_pool.h>
+#include <db/storage/file_manager.h>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace db
 {
@@ -2218,11 +2227,662 @@ void rid_spool::finalize()
                        release lock, then become closed. Explicitly report close failures.
 
     implementation:
-        S5/S6: Add storage owners and the parse/bind/execute/error conversion boundary.
-        S6/S7: Implement startup locking, empty-root initialization and controlled reset.
-        All methods are only declared; CLI must not call them before implementation.
-        Import remains Step 8 and has no entry point in this header yet.
+        Startup locking, initialization/reset, statement dispatch and shutdown are implemented.
+        Fixed query assembly supports single-table predicates, correlated subqueries and LIMIT.
+        Join/aggregate/sort, index/constraint changes and import report feature_unsupported.
+        Formatter and CLI integration remain separate work.
 */
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+namespace
+{
+
+db_error engine_io(const std::string& operation,const std::filesystem::path& path,int number)
+{
+    error_context context;
+    context.operation = operation;
+    context.path = path.string();
+    context.os_error = number;
+    return db_error(error_code::io_error,"engine filesystem operation failed",std::move(context));
+}
+
+std::filesystem::path engine_root(const engine_options& options,bool initializing)
+{
+    if(options.data_root.empty() || options.data_root.native().find('\0') != std::string::npos ||
+       options.buffer_frames < 2 || options.buffer_frames >= std::numeric_limits<frame_id>::max())
+        throw db_error(error_code::invalid_argument,"invalid engine options");
+    std::filesystem::path root = std::filesystem::weakly_canonical(std::filesystem::absolute(options.data_root));
+    if(initializing)
+    {
+        const char * home = std::getenv("HOME");
+        std::filesystem::path project = std::filesystem::weakly_canonical(
+            std::filesystem::path(__FILE__).parent_path().parent_path().parent_path());
+        if(root == root.root_path() || root == std::filesystem::current_path() || root == project ||
+           (home && root == std::filesystem::weakly_canonical(home)))
+            throw db_error(error_code::invalid_argument,"unsafe initialization directory");
+        std::filesystem::create_directories(root);
+    }
+    if(!std::filesystem::exists(root))
+        throw db_error(error_code::object_not_found,"data directory does not exist");
+    if(!std::filesystem::is_directory(root))
+        throw db_error(error_code::invalid_argument,"data root is not a directory");
+    return root;
+}
+
+int acquire_engine_lock(const std::filesystem::path& root)
+{
+    std::filesystem::path file = root / ".idbs.lock";
+    fd_guard descriptor(::open(file.c_str(),O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW,0600));
+    if(descriptor.get() < 0)
+        throw engine_io("engine.lock.open",file,errno);
+    struct stat status{};
+    if(::fstat(descriptor.get(),&status) != 0)
+        throw engine_io("engine.lock.stat",file,errno);
+    if(!S_ISREG(status.st_mode))
+        throw db_error(error_code::invalid_argument,"engine lock must be a regular file");
+    if(::flock(descriptor.get(),LOCK_EX | LOCK_NB) != 0)
+    {
+        int number = errno;
+        if(number == EWOULDBLOCK || number == EAGAIN)
+            throw db_error(error_code::resource_busy,"data directory is already in use");
+        throw engine_io("engine.lock.acquire",file,number);
+    }
+    // Keep the lock file in place: unlinking it would allow locking a second inode.
+    return descriptor.release();
+}
+
+void close_engine_lock(fd_guard& lock,const std::filesystem::path& root)
+{
+    int descriptor = lock.release();
+    if(descriptor >= 0 && ::close(descriptor) != 0)
+        throw engine_io("engine.lock.close",root / ".idbs.lock",errno);
+}
+
+bool recoverable_engine_error(error_code code)
+{
+    switch(code)
+    {
+        case error_code::invalid_argument:
+        case error_code::syntax_error:
+        case error_code::feature_unsupported:
+        case error_code::no_database:
+        case error_code::object_not_found:
+        case error_code::object_exists:
+        case error_code::ambiguous_column:
+        case error_code::type_mismatch:
+        case error_code::value_out_of_range:
+        case error_code::not_null_violation:
+        case error_code::duplicate_key:
+        case error_code::foreign_key_violation:
+        case error_code::primary_key_definition:
+        case error_code::dependency_exists:
+        case error_code::buffer_exhausted:
+        case error_code::resource_busy:
+        case error_code::resource_limit:
+            return true;
+        default:
+            return false;
+    }
+}
+
+void select_database(database_manager& catalog,std::string_view name)
+{
+    for(const database_info& database : catalog.list_databases())
+        if(database.name == name)
+        {
+            catalog.use_database(database.id);
+            return;
+        }
+    throw db_error(error_code::object_not_found,"database does not exist");
+}
+
+bound_select copy_query(const bound_select& query);
+
+bound_subquery copy_subquery(const bound_subquery& query)
+{
+    if(!query.query)
+        throw db_error(error_code::internal_error,"missing bound subquery");
+    return {std::make_unique<bound_select>(copy_query(*query.query))};
+}
+
+bound_operand copy_operand(const bound_operand& operand)
+{
+    if(const bound_column * column = std::get_if<bound_column>(&operand))
+        return *column;
+    if(const value * literal_value = std::get_if<value>(&operand))
+        return *literal_value;
+    return copy_subquery(std::get<bound_subquery>(operand));
+}
+
+bound_filter copy_filter(const bound_filter& predicates)
+{
+    bound_filter result;
+    result.reserve(predicates.size());
+    for(const bound_predicate& predicate : predicates)
+    {
+        if(const bound_comparison * comparison = std::get_if<bound_comparison>(&predicate))
+            result.emplace_back(bound_comparison{comparison->left,comparison->operation,copy_operand(comparison->right)});
+        else if(const bound_null_check * check = std::get_if<bound_null_check>(&predicate))
+            result.emplace_back(*check);
+        else if(const bound_in * in = std::get_if<bound_in>(&predicate))
+        {
+            if(const std::vector<value> * values = std::get_if<std::vector<value>>(&in->right))
+                result.emplace_back(bound_in{in->column,*values});
+            else
+                result.emplace_back(bound_in{in->column,copy_subquery(std::get<bound_subquery>(in->right))});
+        }
+        else
+            result.emplace_back(std::get<bound_like>(predicate));
+    }
+    return result;
+}
+
+bound_select copy_query(const bound_select& query)
+{
+    bound_select result;
+    result.tables = query.tables;
+    result.where = copy_filter(query.where);
+    result.projection = query.projection;
+    result.columns = query.columns;
+    result.group_by = query.group_by;
+    result.order_by = query.order_by;
+    result.limit = query.limit;
+    return result;
+}
+
+void validate_query_plan(const bound_select& query);
+
+void validate_filter_plan(const bound_filter& predicates)
+{
+    for(const bound_predicate& predicate : predicates)
+    {
+        const bound_subquery * query = nullptr;
+        if(const bound_comparison * comparison = std::get_if<bound_comparison>(&predicate))
+            query = std::get_if<bound_subquery>(&comparison->right);
+        else if(const bound_in * in = std::get_if<bound_in>(&predicate))
+            query = std::get_if<bound_subquery>(&in->right);
+        if(query)
+        {
+            if(!query->query)
+                throw db_error(error_code::internal_error,"missing bound subquery");
+            validate_query_plan(*query->query);
+        }
+    }
+}
+
+void validate_query_plan(const bound_select& query)
+{
+    if(query.tables.size() != 1 || query.group_by || query.order_by)
+        throw db_error(error_code::feature_unsupported,"join, grouping and sorting executors are not implemented");
+    for(const bound_selector& selector : query.projection)
+    {
+        const bound_column * column = std::get_if<bound_column>(&selector);
+        if(!column || column->source_index != 0 || column->scope_depth != 0)
+            throw db_error(error_code::feature_unsupported,"aggregate or outer-column projection is not implemented");
+    }
+    validate_filter_plan(query.where);
+}
+
+class limit_executor final : public executor
+{
+private:
+    std::unique_ptr<executor> child_;
+    bound_limit limit_;
+    void do_open() override { child_->open(); }
+    void do_close() noexcept override { child_->close(); }
+    std::optional<row> do_next() override
+    {
+        if(limit_.count == 0)
+            return std::nullopt;
+        while(limit_.offset != 0)
+        {
+            if(!child_->next())
+                return std::nullopt;
+            --limit_.offset;
+        }
+        std::optional<row> result = child_->next();
+        if(result)
+            --limit_.count;
+        return result;
+    }
+public:
+    limit_executor(std::unique_ptr<executor> child,bound_limit limit)
+        : child_(std::move(child)),limit_(limit) {}
+    ~limit_executor() noexcept override { close(); }
+    const result_schema& schema() const noexcept override { return child_->schema(); }
+};
+
+std::unique_ptr<executor> make_query_executor(const bound_select& query,database_manager& catalog,
+    const std::vector<const row *>& outer_rows);
+
+filter_context query_filter_context(database_manager& catalog,const std::vector<const row *>& outer_rows)
+{
+    filter_context context;
+    context.resolve_column = [outer_rows](const bound_column& column,const row& input) -> value
+    {
+        if(column.source_index != 0 || column.scope_depth > outer_rows.size())
+            throw db_error(error_code::internal_error,"invalid query column scope");
+        const row& source = column.scope_depth == 0 ? input : *outer_rows[column.scope_depth - 1];
+        if(column.ordinal >= source.size())
+            throw db_error(error_code::internal_error,"invalid query column ordinal");
+        return source[column.ordinal];
+    };
+    context.make_subquery = [&catalog,outer_rows](const bound_select& query,const row& input) -> std::unique_ptr<executor>
+    {
+        std::vector<const row *> scopes = outer_rows;
+        scopes.insert(scopes.begin(),&input);
+        return make_query_executor(query,catalog,scopes);
+    };
+    return context;
+}
+
+// Fixed Scan -> Filter -> Projection -> Limit planning. Keep assembly separate
+// from statement dispatch so later plan/optimizer objects can replace it.
+std::unique_ptr<executor> make_query_executor(const bound_select& query,database_manager& catalog,
+    const std::vector<const row *>& outer_rows)
+{
+    validate_query_plan(query);
+    std::unique_ptr<executor> pipeline = std::make_unique<seq_scan_executor>(catalog,query.tables[0]);
+    pipeline = std::make_unique<filter_executor>(std::move(pipeline),copy_filter(query.where),
+        query_filter_context(catalog,outer_rows));
+    std::vector<std::size_t> ordinals;
+    for(const bound_selector& selector : query.projection)
+        ordinals.push_back(std::get<bound_column>(selector).ordinal);
+    pipeline = std::make_unique<projection_executor>(std::move(pipeline),std::move(ordinals),query.columns);
+    if(query.limit)
+        pipeline = std::make_unique<limit_executor>(std::move(pipeline),*query.limit);
+    return pipeline;
+}
+
+// DML retains the RID that produced the last input row. Filtering may consume
+// several rows per next(), but a returned row always belongs to current_id().
+class target_scan_executor final : public executor
+{
+private:
+    table_lease& table_;
+    result_schema columns_;
+    std::optional<record_scan> scan_;
+    rid current_;
+    void do_open() override { scan_.emplace(table_.records().scan()); }
+    void do_close() noexcept override { scan_.reset(); }
+    std::optional<row> do_next() override
+    {
+        std::optional<scan_item> item = scan_->next();
+        if(!item)
+            return std::nullopt;
+        current_ = item->id;
+        return table_.codec().decode(item->bytes);
+    }
+public:
+    explicit target_scan_executor(table_lease& table):table_(table)
+    {
+        for(const column_schema& column : table.schema().columns)
+            columns_.push_back({column.name,column.type,column_nullable(table.schema(),column)});
+    }
+    ~target_scan_executor() noexcept override { close(); }
+    const result_schema& schema() const noexcept override { return columns_; }
+    rid current_id() const noexcept { return current_; }
+};
+
+rid_spool collect_targets(table_lease& table,const bound_filter& predicates,
+    database_manager& catalog,spool_options options)
+{
+    validate_filter_plan(predicates);
+    std::unique_ptr<target_scan_executor> source = std::make_unique<target_scan_executor>(table);
+    target_scan_executor * scan = source.get();
+    filter_executor filter(std::move(source),copy_filter(predicates),query_filter_context(catalog,{}));
+    rid_spool targets(options);
+    filter.open();
+    while(filter.next())
+        targets.append(scan->current_id());
+    filter.close();
+    targets.seal_sorted_unique();
+    return targets;
+}
+
+void require_writable_table(const bound_table& table)
+{
+    if(table.schema.primary_key || !table.schema.foreign_keys.empty() || !table.schema.indexes.empty())
+        throw db_error(error_code::feature_unsupported,"constraint and index maintenance are not implemented");
+}
+
+class execution_dispatch
+{
+private:
+    database_manager& catalog_;
+    const engine_options& options_;
+    statement_context& context_;
+
+    statement_result names_result(const std::string& label,const std::vector<std::string>& names)
+    {
+        result_schema columns{{label,data_type::VARCHAR,false}};
+        result_spool rows(columns,options_.result_buffer);
+        for(const std::string& name : names)
+            rows.append({name});
+        rows.seal();
+        return query_result{std::move(columns),std::move(rows)};
+    }
+public:
+    execution_dispatch(database_manager& catalog,const engine_options& options,statement_context& context)
+        : catalog_(catalog),options_(options),context_(context) {}
+
+    statement_result operator()(const bound_create_database& statement)
+    {
+        (void)catalog_.create_database(statement.name,context_);
+        return command_result{};
+    }
+    statement_result operator()(const bound_drop_database& statement)
+    {
+        catalog_.drop_database(statement.id,context_);
+        return command_result{};
+    }
+    statement_result operator()(const bound_use_database& statement)
+    {
+        catalog_.use_database(statement.id);
+        return command_result{};
+    }
+    statement_result operator()(const bound_show_databases&)
+    {
+        std::vector<std::string> names;
+        for(const database_info& database : catalog_.list_databases())
+            names.push_back(database.name);
+        return names_result("DATABASES",names);
+    }
+    statement_result operator()(const bound_show_tables&)
+    {
+        std::vector<std::string> names;
+        for(const table_info& table : catalog_.list_tables())
+            names.push_back(table.name);
+        return names_result("TABLES",names);
+    }
+    statement_result operator()(const bound_show_indexes& statement)
+    {
+        std::vector<std::string> names;
+        for(const bound_table& table : statement.tables)
+            for(const index_schema& index : table.schema.indexes)
+                names.push_back(table.schema.name + "." + index.name);
+        std::sort(names.begin(),names.end());
+        return names_result("INDEXES",names);
+    }
+    statement_result operator()(const bound_create_table& statement)
+    {
+        (void)catalog_.create_table(statement.request,context_);
+        return command_result{};
+    }
+    statement_result operator()(const bound_drop_table& statement)
+    {
+        catalog_.drop_table(statement.table.schema.id,context_);
+        return command_result{};
+    }
+    statement_result operator()(const bound_describe_table& statement)
+    {
+        return describe_result{statement.table.schema};
+    }
+    statement_result operator()(const bound_noop&) { return command_result{}; }
+    statement_result operator()(const bound_select& statement)
+    {
+        std::unique_ptr<executor> pipeline = make_query_executor(statement,catalog_,{});
+        result_spool rows(pipeline->schema(),options_.result_buffer);
+        pipeline->open();
+        while(std::optional<row> input = pipeline->next())
+            rows.append(*input);
+        pipeline->close();
+        rows.seal();
+        return query_result{statement.columns,std::move(rows)};
+    }
+    statement_result operator()(const bound_insert& statement)
+    {
+        require_writable_table(statement.table);
+        table_lease table = catalog_.open_table(statement.table.schema.id);
+        mutation_service mutations;
+        for(const row& values : statement.rows)
+            (void)mutations.insert(table,values,context_);
+        return affected_rows_result{context_.completed_rows};
+    }
+    statement_result operator()(const bound_update& statement)
+    {
+        require_writable_table(statement.table);
+        table_lease table = catalog_.open_table(statement.table.schema.id);
+        rid_spool targets = collect_targets(table,statement.where,catalog_,options_.rid_buffer);
+        mutation_service mutations;
+        while(std::optional<rid> id = targets.next())
+        {
+            context_.phase = statement_phase::preparing;
+            row replacement = table.codec().decode(table.records().get(*id));
+            for(const bound_assignment& assignment : statement.assignments)
+                replacement[assignment.column.ordinal] = assignment.replacement;
+            (void)mutations.update(table,*id,replacement,context_);
+        }
+        targets.finalize();
+        return affected_rows_result{context_.completed_rows};
+    }
+    statement_result operator()(const bound_delete& statement)
+    {
+        require_writable_table(statement.table);
+        table_lease table = catalog_.open_table(statement.table.schema.id);
+        rid_spool targets = collect_targets(table,statement.where,catalog_,options_.rid_buffer);
+        mutation_service mutations;
+        while(std::optional<rid> id = targets.next())
+            (void)mutations.erase(table,*id,context_);
+        targets.finalize();
+        return affected_rows_result{context_.completed_rows};
+    }
+    template<class Statement>
+    statement_result operator()(const Statement&)
+    {
+        throw db_error(error_code::feature_unsupported,"this statement has no execution service yet");
+    }
+};
+
+} // namespace
+
+struct engine::runtime
+{
+    // Destruction reverses this order; keep the directory locked until all
+    // catalog registrations, buffer frames and file handles are released.
+    fd_guard lock;
+    catalog_store store;
+    file_manager files;
+    buffer_pool_manager buffers;
+    database_manager catalog;
+
+    explicit runtime(const engine_options& options)
+        : lock(acquire_engine_lock(options.data_root)),
+          store(options.data_root),
+          buffers(files,options.buffer_frames),
+          catalog(store,files,buffers) {}
+};
+
+engine::engine(engine_options options):options_(std::move(options))
+{
+    options_.data_root = engine_root(options_,false);
+    runtime_ = std::make_unique<runtime>(options_);
+    state_ = engine_state::ready;
+}
+
+engine::~engine() noexcept
+{
+    try
+    {
+        shutdown();
+    }
+    catch(...)
+    {
+        std::fprintf(stderr,"[WARN] Failed to shut down database engine.\n");
+        runtime_.reset();
+    }
+}
+
+void engine::initialize(const engine_options& options)
+{
+    std::filesystem::path root = engine_root(options,true);
+    fd_guard lock(acquire_engine_lock(root));
+    catalog_store store(root);
+    if(!std::filesystem::exists(root / "engine.meta.json"))
+    {
+        for(const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(root))
+            if(entry.path().filename() != ".idbs.lock")
+                throw db_error(error_code::invalid_argument,"cannot initialize an unowned nonempty directory");
+        store.init_meta();
+    }
+    else
+    {
+        root_catalog snapshot = store.load_root();
+        // Validate every database before changing any published catalog.
+        for(const database_info& database : snapshot.databases)
+            (void)store.load_database(database.id);
+        file_manager files;
+        buffer_pool_manager buffers(files,options.buffer_frames);
+        database_manager catalog(store,files,buffers);
+        for(const database_info& database : snapshot.databases)
+        {
+            statement_context context;
+            catalog.drop_database(database.id,context);
+        }
+        catalog.close();
+        buffers.shutdown();
+    }
+    close_engine_lock(lock,root);
+}
+
+void engine::use_database(std::string_view name)
+{
+    if(state_ != engine_state::ready)
+        throw db_error(error_code::resource_busy,"engine is not ready");
+    try
+    {
+        select_database(runtime_->catalog,name);
+    }
+    catch(const db_error& error)
+    {
+        if(!recoverable_engine_error(error.code()))
+            state_ = engine_state::poisoned;
+        throw;
+    }
+    catch(...)
+    {
+        state_ = engine_state::poisoned;
+        throw;
+    }
+}
+
+statement_outcome engine::execute_sql(std::string_view sql)
+{
+    statement_context context;
+    try
+    {
+        if(state_ != engine_state::ready)
+        {
+            failure_info failure;
+            failure.code = error_code::resource_busy;
+            failure.message = "engine is not ready";
+            failure.effect = state_ == engine_state::closed ? failure_effect::unchanged : failure_effect::unknown;
+            failure.fatal = true;
+            return failure;
+        }
+        try
+        {
+            node_ptr<statement> ast = parser{}.parse_one(sql);
+            bound_statement bound = binder{}.bind(*ast,runtime_->catalog);
+            return std::visit(execution_dispatch(runtime_->catalog,options_,context),bound);
+        }
+        catch(const db_error& error)
+        {
+            bool writing = context.phase == statement_phase::applying_row;
+            bool published = context.phase == statement_phase::metadata_published;
+            bool fatal = writing || published || !recoverable_engine_error(error.code());
+            if(fatal)
+                state_ = engine_state::poisoned;
+            failure_info failure;
+            failure.code = error.code();
+            failure.message = error.what();
+            failure.context = error.context();
+            failure.completed_rows = context.completed_rows;
+            failure.input_path = context.input_path;
+            failure.input_line = context.input_line;
+            failure.fatal = fatal;
+            failure.effect = published ? failure_effect::metadata_published :
+                fatal ? failure_effect::unknown :
+                context.completed_rows != 0 ? failure_effect::completed_prefix : failure_effect::unchanged;
+            return failure;
+        }
+        catch(const std::filesystem::filesystem_error& error)
+        {
+            state_ = engine_state::poisoned;
+            failure_info failure;
+            failure.code = error_code::io_error;
+            failure.message = error.what();
+            failure.context.path = error.path1().string();
+            failure.context.os_error = error.code().value();
+            failure.completed_rows = context.completed_rows;
+            failure.effect = context.phase == statement_phase::metadata_published ?
+                failure_effect::metadata_published : failure_effect::unknown;
+            return failure;
+        }
+    }
+    catch(...)
+    {
+        // Includes allocation failures while constructing either result variant.
+        state_ = engine_state::poisoned;
+        throw;
+    }
+}
+
+engine_state engine::state() const noexcept
+{
+    return state_;
+}
+
+void engine::shutdown()
+{
+    if(state_ == engine_state::closed || !runtime_)
+    {
+        state_ = engine_state::closed;
+        return;
+    }
+    try
+    {
+        runtime_->catalog.close();
+        runtime_->buffers.shutdown();
+        close_engine_lock(runtime_->lock,options_.data_root);
+        runtime_.reset();
+        state_ = engine_state::closed;
+    }
+    catch(...)
+    {
+        state_ = engine_state::poisoned;
+        throw;
+    }
+}
 
 /*
     FUNCTIONS : WRITE BATCH / WRITE INTERACTIVE
