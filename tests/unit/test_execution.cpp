@@ -1029,6 +1029,301 @@ void mutation_storage_failure()
     fixture.buffers.check_invariants();
 }
 
+void result_spool_rows_and_lifecycle()
+{
+    result_schema columns{{"id",data_type::INT,false},{"name",data_type::VARCHAR,true},
+                          {"score",data_type::FLOAT,true}};
+    result_spool spool(columns,{});
+    expect_scan_error(error_code::internal_error,[&]{(void)spool.next();});
+    row values{std::int32_t{1},std::string(200,'a'),1.5};
+    row expected = values;
+    spool.append(values);
+    values[1] = std::string("changed by caller");
+    spool.append({std::int32_t{2},std::monostate{},std::monostate{}});
+    spool.seal();
+    expect_scan_error(error_code::internal_error,[&]{spool.seal();});
+    expect_scan_error(error_code::internal_error,[&]{spool.append(values);});
+    std::optional<row> first = spool.next();
+    CHECK(first && *first == expected);
+    CHECK((spool.next() == row{std::int32_t{2},std::monostate{},std::monostate{}}));
+    CHECK(!spool.next() && !spool.next());
+    spool.finalize();
+    spool.finalize();
+    CHECK(*first == expected); // Returned rows survive cleanup of the spool.
+    expect_scan_error(error_code::internal_error,[&]{(void)spool.next();});
+    expect_scan_error(error_code::internal_error,[&]{spool.seal();});
+    expect_scan_error(error_code::internal_error,[&]{spool.append(values);});
+
+    result_spool empty({},spool_options{0});
+    empty.seal();
+    CHECK(!empty.next() && !empty.next());
+    empty.finalize();
+    result_spool abandoned(columns,{});
+    abandoned.append(expected);
+    abandoned.finalize(); // Cleanup is also allowed before sealing.
+    expect_scan_error(error_code::internal_error,[&]{abandoned.seal();});
+}
+
+void result_spool_validation()
+{
+    expect_scan_error(error_code::invalid_argument,[]{
+        result_spool spool({{"bad",static_cast<data_type>(99),true}},{});
+    });
+    const std::vector<row> invalid_rows{
+        {},
+        {std::int32_t{1},0.5,std::string("extra")},
+        {std::monostate{},0.5},
+        {1.0,0.5},
+        {std::int32_t{1},std::int32_t{2}},
+        {std::int32_t{1},std::numeric_limits<double>::infinity()},
+        {std::int32_t{1},std::numeric_limits<double>::quiet_NaN()}
+    };
+    for(const row& invalid : invalid_rows)
+    {
+        result_spool spool({{"id",data_type::INT,false},{"score",data_type::FLOAT,true}},{});
+        spool.append({std::int32_t{1},0.5});
+        expect_scan_error(error_code::internal_error,[&]{spool.append(invalid);});
+        expect_scan_error(error_code::internal_error,[&]{spool.seal();});
+        expect_scan_error(error_code::internal_error,[&]{(void)spool.next();});
+        expect_scan_error(error_code::internal_error,[&]{spool.append({std::int32_t{2},0.5});});
+        spool.finalize();
+        spool.finalize();
+    }
+}
+
+void result_spool_memory_limits()
+{
+    expect_scan_error(error_code::resource_limit,[]{result_spool spool(integer_schema(),spool_options{0});});
+    expect_scan_error(error_code::resource_limit,[]{
+        result_spool spool({{std::string(2048,'x'),data_type::INT,true}},spool_options{1024});
+    });
+    result_spool no_rows({},spool_options{0});
+    expect_scan_error(error_code::resource_limit,[&]{no_rows.append({});});
+    expect_scan_error(error_code::internal_error,[&]{no_rows.seal();});
+
+    // Even empty rows need outer vector slots. Growth temporarily owns both buffers.
+    result_spool growing({},spool_options{5 * sizeof(row)});
+    growing.append({});
+    growing.append({});
+    growing.append({});
+    expect_scan_error(error_code::resource_limit,[&]{growing.append({});});
+    expect_scan_error(error_code::internal_error,[&]{(void)growing.next();});
+    growing.finalize();
+
+    std::size_t schema_bytes = sizeof(result_column) + std::string("id").capacity() + 1;
+    result_spool exact(integer_schema(),spool_options{schema_bytes + sizeof(row) + sizeof(value)});
+    exact.append({std::int32_t{42}});
+    exact.seal();
+    CHECK((exact.next() == row{std::int32_t{42}}));
+    CHECK(!exact.next());
+    result_spool too_small(integer_schema(),spool_options{schema_bytes + sizeof(row) + sizeof(value) - 1});
+    expect_scan_error(error_code::resource_limit,[&]{too_small.append({std::int32_t{42}});});
+
+    result_spool strings({{"text",data_type::VARCHAR,true}},spool_options{1024});
+    row input{std::string("abc")};
+    std::get<std::string>(input[0]).reserve(10000);
+    strings.append(input); // Spare capacity in borrowed input is not retained.
+    strings.append({std::string("a\0b",3)});
+    strings.seal();
+    CHECK((strings.next() == row{std::string("abc")}));
+    CHECK((strings.next() == row{std::string("a\0b",3)}));
+    CHECK(!strings.next());
+    result_spool oversized({{"text",data_type::VARCHAR,true}},spool_options{1024});
+    oversized.append({std::string("prefix")});
+    expect_scan_error(error_code::resource_limit,[&]{oversized.append({std::string(2048,'x')});});
+    expect_scan_error(error_code::internal_error,[&]{oversized.seal();});
+    expect_scan_error(error_code::internal_error,[&]{(void)oversized.next();});
+}
+
+void result_spool_moves()
+{
+    result_spool building(integer_schema(),{});
+    building.append({std::int32_t{1}});
+    result_spool destination(std::move(building));
+    expect_scan_error(error_code::internal_error,[&]{building.append({std::int32_t{99}});});
+    expect_scan_error(error_code::internal_error,[&]{building.seal();});
+    expect_scan_error(error_code::internal_error,[&]{(void)building.next();});
+    expect_scan_error(error_code::internal_error,[&]{building.finalize();});
+    destination.append({std::int32_t{2}});
+    destination.seal();
+    CHECK((destination.next() == row{std::int32_t{1}}));
+    result_spool reading(std::move(destination));
+    CHECK((reading.next() == row{std::int32_t{2}}));
+    CHECK(!reading.next());
+    result_spool exhausted(std::move(reading));
+    CHECK(!exhausted.next() && !exhausted.next());
+    exhausted.finalize();
+    result_spool finalized(std::move(exhausted));
+    finalized.finalize();
+    expect_scan_error(error_code::internal_error,[&]{(void)finalized.next();});
+
+    result_spool failed({},spool_options{0});
+    expect_scan_error(error_code::resource_limit,[&]{failed.append({});});
+    result_spool still_failed(std::move(failed));
+    expect_scan_error(error_code::internal_error,[&]{still_failed.seal();});
+    still_failed.finalize();
+}
+
+rid spool_id(page_id page,slot_id slot)
+{
+    rid id;
+    id.pid = page;
+    id.sid = slot;
+    return id;
+}
+
+void rid_spool_order_and_lifecycle()
+{
+    rid_spool spool({});
+    expect_scan_error(error_code::internal_error,[&]{(void)spool.next();});
+    const std::vector<rid> input{spool_id(9,0),spool_id(2,7),spool_id(2,0),spool_id(9,0),
+        spool_id(invalid_page_id - 1,invalid_slot_id - 1),spool_id(2,7)};
+    for(rid id : input)
+        spool.append(id);
+    spool.seal_sorted_unique();
+    expect_scan_error(error_code::internal_error,[&]{spool.seal_sorted_unique();});
+    expect_scan_error(error_code::internal_error,[&]{spool.append(spool_id(2,1));});
+    const std::vector<rid> expected{spool_id(2,0),spool_id(2,7),spool_id(9,0),
+        spool_id(invalid_page_id - 1,invalid_slot_id - 1)};
+    for(rid id : expected)
+    {
+        std::optional<rid> actual = spool.next();
+        CHECK(actual && *actual == id);
+    }
+    CHECK(!spool.next() && !spool.next());
+    spool.finalize();
+    spool.finalize();
+    expect_scan_error(error_code::internal_error,[&]{(void)spool.next();});
+    expect_scan_error(error_code::internal_error,[&]{spool.append(spool_id(2,0));});
+    expect_scan_error(error_code::internal_error,[&]{spool.seal_sorted_unique();});
+
+    rid_spool empty(spool_options{0});
+    empty.seal_sorted_unique();
+    CHECK(!empty.next() && !empty.next());
+    empty.finalize();
+    rid_spool abandoned({});
+    abandoned.append(spool_id(2,0));
+    abandoned.finalize();
+    expect_scan_error(error_code::internal_error,[&]{abandoned.seal_sorted_unique();});
+}
+
+void rid_spool_validation_and_limits()
+{
+    const std::vector<rid> invalid{rid{},spool_id(0,0),spool_id(1,0),
+        spool_id(invalid_page_id,0),spool_id(2,invalid_slot_id)};
+    for(rid id : invalid)
+    {
+        rid_spool spool({});
+        spool.append(spool_id(2,0));
+        expect_scan_error(error_code::invalid_rid,[&]{spool.append(id);});
+        expect_scan_error(error_code::internal_error,[&]{spool.seal_sorted_unique();});
+        expect_scan_error(error_code::internal_error,[&]{(void)spool.next();});
+        expect_scan_error(error_code::internal_error,[&]{spool.append(spool_id(2,1));});
+        spool.finalize();
+    }
+    for(std::size_t limit : {std::size_t{0},sizeof(rid) - 1})
+    {
+        rid_spool spool(spool_options{limit});
+        expect_scan_error(error_code::resource_limit,[&]{spool.append(spool_id(2,0));});
+        expect_scan_error(error_code::internal_error,[&]{spool.seal_sorted_unique();});
+    }
+    rid_spool exact(spool_options{sizeof(rid)});
+    exact.append(spool_id(2,0));
+    exact.seal_sorted_unique();
+    CHECK(exact.next() == spool_id(2,0));
+    CHECK(!exact.next());
+    rid_spool duplicates(spool_options{sizeof(rid)});
+    duplicates.append(spool_id(2,0));
+    // Duplicates occupy storage until sealing; they cannot bypass the budget.
+    expect_scan_error(error_code::resource_limit,[&]{duplicates.append(spool_id(2,0));});
+    expect_scan_error(error_code::internal_error,[&]{duplicates.seal_sorted_unique();});
+    rid_spool growth(spool_options{5 * sizeof(rid)});
+    growth.append(spool_id(2,2));
+    growth.append(spool_id(2,1));
+    growth.append(spool_id(2,0));
+    // A fourth slot needs both the old and new allocation during growth.
+    expect_scan_error(error_code::resource_limit,[&]{growth.append(spool_id(2,3));});
+    expect_scan_error(error_code::internal_error,[&]{growth.seal_sorted_unique();});
+    growth.finalize();
+}
+
+void rid_spool_moves()
+{
+    rid_spool original({});
+    original.append(spool_id(3,0));
+    original.append(spool_id(2,0));
+    rid_spool building(std::move(original));
+    expect_scan_error(error_code::internal_error,[&]{original.append(spool_id(2,0));});
+    expect_scan_error(error_code::internal_error,[&]{original.seal_sorted_unique();});
+    expect_scan_error(error_code::internal_error,[&]{(void)original.next();});
+    expect_scan_error(error_code::internal_error,[&]{original.finalize();});
+    building.append(spool_id(2,0));
+    building.seal_sorted_unique();
+    CHECK(building.next() == spool_id(2,0));
+    rid_spool reading(std::move(building));
+    CHECK(reading.next() == spool_id(3,0));
+    CHECK(!reading.next());
+    rid_spool exhausted(std::move(reading));
+    CHECK(!exhausted.next());
+    exhausted.finalize();
+    rid_spool finalized(std::move(exhausted));
+    finalized.finalize();
+    expect_scan_error(error_code::internal_error,[&]{(void)finalized.next();});
+    rid_spool failed({});
+    expect_scan_error(error_code::invalid_rid,[&]{failed.append(rid{});});
+    rid_spool still_failed(std::move(failed));
+    expect_scan_error(error_code::internal_error,[&]{still_failed.seal_sorted_unique();});
+    still_failed.finalize();
+}
+
+void rid_spool_delete_targets()
+{
+    scan_fixture fixture;
+    {
+        table_lease table = fixture.catalog->open_table(fixture.table);
+        for(std::int32_t i = 0;i < 150;++i)
+            (void)table.records().insert(table.codec().encode({i,std::string("item"),double(i)}));
+        statement_context context;
+        mutation_service mutations;
+        rid_spool limited(spool_options{0});
+        expect_scan_error(error_code::resource_limit,[&]{
+            record_scan scan = table.records().scan();
+            while(std::optional<scan_item> item = scan.next())
+                limited.append(item->id);
+        });
+        CHECK(context.completed_rows == 0 && table.records().record_count() == 150);
+        rid_spool targets({});
+        {
+            record_scan scan = table.records().scan();
+            while(std::optional<scan_item> item = scan.next())
+            {
+                row values = table.codec().decode(item->bytes);
+                if(std::get<std::int32_t>(values[0]) % 2 == 0)
+                {
+                    targets.append(item->id);
+                    targets.append(item->id);
+                }
+            }
+        } // End scanning before any mutation.
+        targets.seal_sorted_unique();
+        while(std::optional<rid> id = targets.next())
+            CHECK(mutations.erase(table,*id,context).changed);
+        targets.finalize();
+        CHECK(context.completed_rows == 75 && table.records().record_count() == 75);
+        record_scan remaining = table.records().scan();
+        std::size_t count = 0;
+        while(std::optional<scan_item> item = remaining.next())
+        {
+            row values = table.codec().decode(item->bytes);
+            CHECK(std::get<std::int32_t>(values[0]) % 2 == 1);
+            ++count;
+        }
+        CHECK(count == 75);
+    }
+    fixture.buffers.check_invariants();
+    fixture.catalog->close();
+}
+
 void scan_filter_projection_pipeline()
 {
     scan_fixture fixture;
@@ -1043,9 +1338,17 @@ void scan_filter_projection_pipeline()
     std::unique_ptr<executor> scan = std::make_unique<seq_scan_executor>(*fixture.catalog,query.tables[0]);
     std::unique_ptr<executor> filter = std::make_unique<filter_executor>(std::move(scan),std::move(query.where));
     projection_executor projection(std::move(filter),{1,0},std::move(query.columns));
-    CHECK((collect_rows(projection) == std::vector<row>{{std::string("item"),std::int32_t{98}},
-        {std::string("item"),std::int32_t{99}}}));
+    result_spool spool(projection.schema(),{});
+    projection.open();
+    while(std::optional<row> input = projection.next())
+        spool.append(*input);
+    projection.close();
     fixture.catalog->close();
+    spool.seal();
+    CHECK((spool.next() == row{std::string("item"),std::int32_t{98}}));
+    CHECK((spool.next() == row{std::string("item"),std::int32_t{99}}));
+    CHECK(!spool.next());
+    spool.finalize();
 }
 
 }
@@ -1072,8 +1375,16 @@ int main()
         mutation_preparation_failures();
         mutation_count_overflow();
         mutation_storage_failure();
+        result_spool_rows_and_lifecycle();
+        result_spool_validation();
+        result_spool_memory_limits();
+        result_spool_moves();
+        rid_spool_order_and_lifecycle();
+        rid_spool_validation_and_limits();
+        rid_spool_moves();
+        rid_spool_delete_targets();
         scan_filter_projection_pipeline();
-        std::cout << "execution binding, pipeline and mutation tests passed\n";
+        std::cout << "execution binding, pipeline, mutation and spool tests passed\n";
         return 0;
     }
     catch(const std::exception& error)

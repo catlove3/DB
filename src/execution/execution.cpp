@@ -1932,9 +1932,270 @@ mutation_result mutation_service::erase(table_lease& table, rid id, statement_co
         Copying and move assignment are disabled. No database leases are retained.
 
     implementation:
-        S3/S4: Implement storage, byte accounting and lifecycle checks together.
-        Constructors, destructors and all operational methods are only declared.
+        Both spools implement bounded memory storage and lifecycle checks.
+        RID sorting and deduplication are in place; disk spill is not implemented.
 */
+
+namespace
+{
+
+void add_spool_bytes(std::size_t& total,std::size_t count,std::size_t width,std::size_t limit)
+{
+    if(total > limit || count > (limit - total) / width)
+        throw db_error(error_code::resource_limit,"spool memory limit exceeded");
+    total += count * width;
+}
+
+std::size_t spool_row_bytes(const row& values,std::size_t limit,bool copying)
+{
+    std::size_t bytes = 0;
+    add_spool_bytes(bytes,copying ? values.size() : values.capacity(),sizeof(value),limit);
+    for(const value& input : values)
+    {
+        if(const std::string * text = std::get_if<std::string>(&input))
+        {
+            // Copy only the contents, not unused capacity reserved by the caller.
+            std::size_t capacity = copying ? std::max(text->size(),std::string{}.capacity()) : text->capacity();
+            add_spool_bytes(bytes,capacity,1,limit);
+            add_spool_bytes(bytes,1,1,limit);
+        }
+    }
+    return bytes;
+}
+
+} // namespace
+
+result_spool::result_spool(result_schema columns, spool_options options)
+    : columns_(std::move(columns)),options_(options)
+{
+    add_spool_bytes(used_bytes_,columns_.capacity(),sizeof(result_column),options_.memory_limit_bytes);
+    for(const result_column& column : columns_)
+    {
+        if(column.type != data_type::INT && column.type != data_type::FLOAT && column.type != data_type::VARCHAR)
+            throw db_error(error_code::invalid_argument,"invalid result spool column type");
+        add_spool_bytes(used_bytes_,column.label.capacity(),1,options_.memory_limit_bytes);
+        add_spool_bytes(used_bytes_,1,1,options_.memory_limit_bytes);
+    }
+}
+
+result_spool::~result_spool() noexcept = default;
+
+result_spool::result_spool(result_spool&& other) noexcept
+    : columns_(std::move(other.columns_)),
+      options_(other.options_),
+      rows_(std::move(other.rows_)),
+      used_bytes_(other.used_bytes_),
+      read_position_(other.read_position_),
+      state_(other.state_)
+{
+    other.used_bytes_ = 0;
+    other.read_position_ = 0;
+    other.state_ = spool_state::moved;
+}
+
+void result_spool::append(const row& values)
+{
+    if(state_ != spool_state::building)
+        throw db_error(error_code::internal_error,"result spool is not building");
+    try
+    {
+        if(values.size() != columns_.size())
+            throw db_error(error_code::internal_error,"result row has the wrong column count");
+        for(std::size_t i = 0;i < values.size();++i)
+        {
+            const value& input = values[i];
+            if(std::holds_alternative<std::monostate>(input))
+            {
+                if(!columns_[i].nullable)
+                    throw db_error(error_code::internal_error,"NULL in a non-nullable result column");
+                continue;
+            }
+            bool matches = (columns_[i].type == data_type::INT && std::holds_alternative<std::int32_t>(input)) ||
+                           (columns_[i].type == data_type::FLOAT && std::holds_alternative<double>(input)) ||
+                           (columns_[i].type == data_type::VARCHAR && std::holds_alternative<std::string>(input));
+            if(!matches)
+                throw db_error(error_code::internal_error,"result value does not match its column type");
+            if(const double * number = std::get_if<double>(&input))
+                if(!std::isfinite(*number))
+                    throw db_error(error_code::internal_error,"non-finite result value");
+        }
+
+        std::size_t limit = options_.memory_limit_bytes;
+        std::size_t peak = used_bytes_;
+        add_spool_bytes(peak,spool_row_bytes(values,limit,true),1,limit);
+        if(rows_.size() == rows_.max_size())
+            throw db_error(error_code::resource_limit,"result spool row count exhausted");
+        if(rows_.size() == rows_.capacity())
+            add_spool_bytes(peak,rows_.size() + 1,sizeof(row),limit);
+
+        row owned(values);
+        std::size_t bytes = spool_row_bytes(owned,limit,false);
+        peak = used_bytes_;
+        add_spool_bytes(peak,bytes,1,limit);
+        std::size_t old_capacity = rows_.capacity();
+        if(rows_.size() == old_capacity)
+        {
+            std::size_t available = (limit - peak) / sizeof(row);
+            std::size_t capacity = old_capacity > rows_.max_size() / 2 ? rows_.max_size() : old_capacity * 2;
+            capacity = std::min(std::max(capacity,rows_.size() + 1),available);
+            if(capacity <= rows_.size())
+                throw db_error(error_code::resource_limit,"result spool memory limit exceeded");
+            rows_.reserve(capacity);
+            // Check actual capacities too; standard containers may reserve extra.
+            add_spool_bytes(peak,rows_.capacity(),sizeof(row),limit);
+        }
+        rows_.push_back(std::move(owned));
+        used_bytes_ += (rows_.capacity() - old_capacity) * sizeof(row) + bytes;
+    }
+    catch(...)
+    {
+        release_storage();
+        state_ = spool_state::failed;
+        throw;
+    }
+}
+
+void result_spool::seal()
+{
+    if(state_ != spool_state::building)
+        throw db_error(error_code::internal_error,"result spool is not building");
+    state_ = spool_state::sealed;
+}
+
+std::optional<row> result_spool::next()
+{
+    if(state_ == spool_state::exhausted)
+        return std::nullopt;
+    if(state_ != spool_state::sealed)
+        throw db_error(error_code::internal_error,"result spool is not sealed");
+    if(read_position_ == rows_.size())
+    {
+        state_ = spool_state::exhausted;
+        return std::nullopt;
+    }
+    return std::move(rows_[read_position_++]);
+}
+
+void result_spool::release_storage() noexcept
+{
+    std::vector<row>{}.swap(rows_);
+    result_schema{}.swap(columns_);
+    used_bytes_ = 0;
+    read_position_ = 0;
+}
+
+void result_spool::finalize()
+{
+    if(state_ == spool_state::moved)
+        throw db_error(error_code::internal_error,"result spool has been moved");
+    if(state_ == spool_state::finalized)
+        return;
+    release_storage();
+    state_ = spool_state::finalized;
+}
+
+rid_spool::rid_spool(spool_options options):options_(options)
+{
+}
+
+rid_spool::~rid_spool() noexcept = default;
+
+rid_spool::rid_spool(rid_spool&& other) noexcept
+    : options_(other.options_),
+      ids_(std::move(other.ids_)),
+      read_position_(other.read_position_),
+      state_(other.state_)
+{
+    other.read_position_ = 0;
+    other.state_ = spool_state::moved;
+}
+
+void rid_spool::append(rid id)
+{
+    if(state_ != spool_state::building)
+        throw db_error(error_code::internal_error,"RID spool is not building");
+    try
+    {
+        if(id.pid < first_record_data_page || id.pid == invalid_page_id || id.sid == invalid_slot_id)
+            throw db_error(error_code::invalid_rid,"invalid RID in spool");
+        if(ids_.size() == ids_.max_size())
+            throw db_error(error_code::resource_limit,"RID spool count exhausted");
+        if(ids_.size() == ids_.capacity())
+        {
+            std::size_t limit = options_.memory_limit_bytes;
+            std::size_t peak = 0;
+            add_spool_bytes(peak,ids_.capacity(),sizeof(rid),limit);
+            std::size_t available = (limit - peak) / sizeof(rid);
+            std::size_t capacity = ids_.capacity() > ids_.max_size() / 2 ? ids_.max_size() : ids_.capacity() * 2;
+            capacity = std::min(std::max(capacity,ids_.size() + 1),available);
+            if(capacity <= ids_.size())
+                throw db_error(error_code::resource_limit,"RID spool memory limit exceeded");
+            ids_.reserve(capacity);
+            add_spool_bytes(peak,ids_.capacity(),sizeof(rid),limit);
+        }
+        ids_.push_back(id);
+    }
+    catch(...)
+    {
+        release_storage();
+        state_ = spool_state::failed;
+        throw;
+    }
+}
+
+void rid_spool::seal_sorted_unique()
+{
+    if(state_ != spool_state::building)
+        throw db_error(error_code::internal_error,"RID spool is not building");
+    try
+    {
+        std::sort(ids_.begin(),ids_.end(),[](const rid& left,const rid& right) noexcept
+        {
+            return left.pid < right.pid || (left.pid == right.pid && left.sid < right.sid);
+        });
+        ids_.erase(std::unique(ids_.begin(),ids_.end()),ids_.end());
+        state_ = spool_state::sealed;
+    }
+    catch(...)
+    {
+        release_storage();
+        state_ = spool_state::failed;
+        throw;
+    }
+}
+
+std::optional<rid> rid_spool::next()
+{
+    if(state_ == spool_state::exhausted)
+        return std::nullopt;
+    if(state_ != spool_state::sealed)
+        throw db_error(error_code::internal_error,"RID spool is not sealed");
+    if(read_position_ == ids_.size())
+    {
+        state_ = spool_state::exhausted;
+        return std::nullopt;
+    }
+    return ids_[read_position_++];
+}
+
+void rid_spool::release_storage() noexcept
+{
+    std::vector<rid>{}.swap(ids_);
+    read_position_ = 0;
+}
+
+void rid_spool::finalize()
+{
+    if(state_ == spool_state::moved)
+        throw db_error(error_code::internal_error,"RID spool has been moved");
+    if(state_ == spool_state::finalized)
+        return;
+    release_storage();
+    state_ = spool_state::finalized;
+}
+
+
+
 
 /*
     CLASS : ENGINE

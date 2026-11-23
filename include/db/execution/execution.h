@@ -20,7 +20,8 @@ namespace db
 class statement;
 class literal;
 
-// Binding, Scan/Filter/Projection and basic row mutations are implemented.
+// Binding, Scan/Filter/Projection, basic row mutations and memory spooling
+// are implemented.
 // Index/constraint maintenance and the remaining execution interfaces still
 // require implementation before the complete SQL pipeline can use them.
 
@@ -182,9 +183,26 @@ struct spool_options
 class result_spool
 {
 private:
+    enum class spool_state
+    {
+        building,
+        sealed,
+        exhausted,
+        failed,
+        finalized,
+        moved
+    };
+
     result_schema columns_;
     spool_options options_;
-    // Add owned rows, byte accounting and building/sealed/failed states together.
+    std::vector<row> rows_;
+    std::size_t used_bytes_ = 0;
+    std::size_t read_position_ = 0;
+    spool_state state_ = spool_state::building;
+
+    // Charge capacities, including schema and conservative string capacity+1.
+    // Row-vector growth also checks the temporary old/new allocation overlap.
+    void release_storage() noexcept;
 public:
     result_spool(result_schema columns, spool_options options);
     ~result_spool() noexcept;
@@ -203,8 +221,22 @@ public:
 class rid_spool
 {
 private:
+    enum class spool_state
+    {
+        building,
+        sealed,
+        exhausted,
+        failed,
+        finalized,
+        moved
+    };
+
     spool_options options_;
-    // Add owned RIDs and byte/state accounting with the memory implementation.
+    std::vector<rid> ids_;
+    std::size_t read_position_ = 0;
+    spool_state state_ = spool_state::building;
+
+    void release_storage() noexcept;
 public:
     explicit rid_spool(spool_options options);
     ~rid_spool() noexcept;
@@ -213,6 +245,8 @@ public:
     rid_spool(rid_spool&&) noexcept;
     rid_spool& operator=(rid_spool&&) = delete;
 
+    // Validate RID shape only; table bounds and liveness belong to the caller.
+    // Charge vector capacity using sizeof(rid), including overlap during growth.
     void append(rid id);
     // Ascending (page,slot), deduplicated; finish scanning before starting DML.
     void seal_sorted_unique();
