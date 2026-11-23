@@ -13,6 +13,10 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <iomanip>
+#include <locale>
+#include <ostream>
+#include <sstream>
 
 namespace db
 {
@@ -2002,6 +2006,12 @@ result_spool::result_spool(result_spool&& other) noexcept
     other.state_ = spool_state::moved;
 }
 
+const result_schema& result_spool::schema() const noexcept
+{
+    return columns_;
+}
+
+
 void result_spool::append(const row& values)
 {
     if(state_ != spool_state::building)
@@ -2645,7 +2655,23 @@ public:
     }
     statement_result operator()(const bound_describe_table& statement)
     {
-        return describe_result{statement.table.schema};
+        describe_result result{statement.table.schema,{}};
+
+        for(const foreign_key_schema& key : result.table.foreign_keys)
+        {
+            if(key.parent_table == result.table.id)
+                continue;
+
+            bool present = false;
+            for(const table_schema& parent : result.referenced_tables)
+                if(parent.id == key.parent_table)
+                    present = true;
+
+            if(!present)
+                result.referenced_tables.push_back(catalog_.describe_table(key.parent_table));
+        }
+
+        return result;
     }
     statement_result operator()(const bound_noop&) { return command_result{}; }
     statement_result operator()(const bound_select& statement)
@@ -2896,7 +2922,616 @@ void engine::shutdown()
         Output failures escape to CLI and cause nonzero exit; do not append another
         error block or imply rollback after a DML result was already committed.
         Interactive display uses the same outcome, with no batch-mode prompt leakage.
-        S6: Implement formatting, finalization and checked flush; no bodies exist yet.
+        Batch CSV and interactive tables share checked writes and consume owned results.
 */
+
+namespace
+{
+
+class output_writer
+{
+private:
+    std::ostream& output_;
+    std::ios_base::fmtflags flags_;
+    std::ostream * tied_;
+    std::string operation_;
+
+    db_error failure() const
+    {
+        error_context context;
+        context.operation = operation_;
+
+        return db_error(error_code::io_error,"result output failed",std::move(context));
+    }
+
+public:
+    output_writer(std::ostream& output,bool interactive)
+        : output_(output),flags_(output.flags()),tied_(output.tie()),
+          operation_(interactive ? "write_interactive" : "write_batch")
+    {
+        if(!output_.good() || !output_.rdbuf())
+            throw failure();
+
+        output_.unsetf(std::ios_base::unitbuf);
+        output_.tie(nullptr);
+    }
+
+    ~output_writer() noexcept
+    {
+        output_.flags(flags_);
+        output_.tie(tied_);
+    }
+
+    void write(std::string_view text)
+    {
+        while(!text.empty())
+        {
+            std::size_t count = std::min(text.size(),
+                static_cast<std::size_t>(std::numeric_limits<std::streamsize>::max()));
+
+            try
+            {
+                output_.write(text.data(),static_cast<std::streamsize>(count));
+            }
+            catch(...)
+            {
+                throw failure();
+            }
+
+            if(!output_)
+                throw failure();
+
+            text.remove_prefix(count);
+        }
+    }
+
+    void flush()
+    {
+        try
+        {
+            output_.flush();
+        }
+        catch(...)
+        {
+            throw failure();
+        }
+
+        if(!output_)
+            throw failure();
+    }
+};
+
+
+class output_cleanup
+{
+private:
+    query_result * query_ = nullptr;
+
+public:
+    explicit output_cleanup(statement_outcome& outcome)
+    {
+        if(statement_result * result = std::get_if<statement_result>(&outcome))
+            query_ = std::get_if<query_result>(result);
+    }
+
+    ~output_cleanup() noexcept
+    {
+        if(!query_)
+            return;
+
+        try
+        {
+            query_->rows.finalize();
+        }
+        catch(...)
+        {
+            // Normal cleanup is explicit; preserve the original output/read error.
+        }
+    }
+};
+
+
+const char * output_message(error_code code) noexcept
+{
+    switch(code)
+    {
+        case error_code::invalid_argument: return "invalid argument";
+        case error_code::syntax_error: return "syntax error";
+        case error_code::feature_unsupported: return "feature unsupported";
+        case error_code::no_database: return "no database selected";
+        case error_code::object_not_found: return "object not found";
+        case error_code::object_exists: return "object already exists";
+        case error_code::ambiguous_column: return "ambiguous column";
+        case error_code::type_mismatch: return "type mismatch";
+        case error_code::value_out_of_range: return "value out of range";
+        case error_code::not_null_violation: return "null value is not allowed";
+        case error_code::invalid_rid: return "invalid record identifier";
+        case error_code::record_not_found: return "record not found";
+        case error_code::duplicate_key: return "duplicate key";
+        case error_code::foreign_key_violation: return "foreign constraint violation";
+        case error_code::primary_key_definition: return "primary constraint definition invalid";
+        case error_code::dependency_exists: return "foreign constraint dependency";
+        case error_code::invalid_file_handle: return "invalid file handle";
+        case error_code::invalid_page: return "invalid storage page";
+        case error_code::invalid_format: return "invalid storage format";
+        case error_code::io_error: return "storage I/O failure";
+        case error_code::buffer_exhausted: return "buffer pool exhausted";
+        case error_code::resource_busy: return "resource busy";
+        case error_code::resource_limit: return "resource limit exceeded";
+        case error_code::internal_error: return "internal execution failure";
+    }
+
+    return "internal execution failure";
+}
+
+
+struct output_cell
+{
+    std::string text;
+    bool string_value = false;
+};
+
+
+output_cell format_value(const value& input)
+{
+    if(std::holds_alternative<std::monostate>(input))
+        return {"NULL",false};
+
+    if(const std::int32_t * number = std::get_if<std::int32_t>(&input))
+        return {std::to_string(*number),false};
+
+    if(const double * number = std::get_if<double>(&input))
+    {
+        if(!std::isfinite(*number))
+            throw db_error(error_code::internal_error,"non-finite output value");
+
+        std::ostringstream text;
+        text.imbue(std::locale::classic());
+        text.exceptions(std::ios_base::badbit | std::ios_base::failbit);
+        text << std::fixed << std::setprecision(2) << *number;
+
+        return {text.str(),false};
+    }
+
+    if(const std::string * text = std::get_if<std::string>(&input))
+        return {*text,true};
+
+    throw db_error(error_code::internal_error,"invalid output value");
+}
+
+
+void validate_output_value(const value& input,data_type type,bool nullable)
+{
+    bool matches = std::holds_alternative<std::monostate>(input) ? nullable :
+        (type == data_type::INT && std::holds_alternative<std::int32_t>(input)) ||
+        (type == data_type::FLOAT && std::holds_alternative<double>(input)) ||
+        (type == data_type::VARCHAR && std::holds_alternative<std::string>(input));
+
+    if(!matches)
+        throw db_error(error_code::internal_error,"output value does not match its schema");
+}
+
+
+void write_csv_cell(output_writer& output,const output_cell& cell)
+{
+    bool quoted = cell.text.find_first_of(",\"\r\n") != std::string::npos ||
+        (cell.string_value && (cell.text.empty() || cell.text == "NULL" ||
+         cell.text.front() == '@' || cell.text == "!ERROR"));
+
+    if(!quoted)
+    {
+        output.write(cell.text);
+        return;
+    }
+
+    output.write("\"");
+    std::size_t begin = 0;
+
+    for(std::size_t i = 0;i < cell.text.size();++i)
+    {
+        if(cell.text[i] != '"')
+            continue;
+
+        output.write(std::string_view(cell.text).substr(begin,i - begin));
+        output.write("\"\"");
+        begin = i + 1;
+    }
+
+    output.write(std::string_view(cell.text).substr(begin));
+    output.write("\"");
+}
+
+
+std::string visible_text(const output_cell& cell)
+{
+    std::string result;
+    const char * digits = "0123456789abcdef";
+
+    for(unsigned char character : cell.text)
+    {
+        switch(character)
+        {
+            case '\n': result += "\\n"; break;
+            case '\r': result += "\\r"; break;
+            case '\t': result += "\\t"; break;
+            case '\\': result += "\\\\"; break;
+            case '|': result += "\\|"; break;
+            default:
+                if(character < 0x20 || character == 0x7f)
+                {
+                    result += "\\x";
+                    result += digits[character >> 4];
+                    result += digits[character & 0x0f];
+                }
+                else
+                    result += static_cast<char>(character);
+        }
+    }
+
+    if(cell.string_value && (cell.text.empty() || cell.text == "NULL"))
+        return '"' + result + '"';
+
+    return result;
+}
+
+
+class output_table
+{
+private:
+    output_writer& output_;
+    bool interactive_;
+    std::vector<std::size_t> widths_;
+
+    void border()
+    {
+        output_.write("+");
+
+        for(std::size_t width : widths_)
+        {
+            output_.write(std::string(width + 2,'-'));
+            output_.write("+");
+        }
+
+        output_.write("\n");
+    }
+
+public:
+    output_table(output_writer& output,bool interactive,const std::vector<output_cell>& headers)
+        : output_(output),interactive_(interactive)
+    {
+        for(const output_cell& header : headers)
+            widths_.push_back(std::min(std::max(visible_text(header).size(),std::size_t{12}),std::size_t{32}));
+
+        if(interactive_)
+            border();
+
+        write_row(headers);
+
+        if(interactive_)
+            border();
+    }
+
+    void write_row(const std::vector<output_cell>& cells)
+    {
+        if(!interactive_)
+        {
+            for(std::size_t i = 0;i < cells.size();++i)
+            {
+                if(i != 0)
+                    output_.write(",");
+
+                write_csv_cell(output_,cells[i]);
+            }
+
+            output_.write("\n");
+            return;
+        }
+
+        std::vector<std::string> text;
+        std::vector<std::size_t> positions(cells.size(),0);
+
+        for(const output_cell& cell : cells)
+            text.push_back(visible_text(cell));
+
+        bool remaining;
+        do
+        {
+            remaining = false;
+            output_.write("|");
+
+            for(std::size_t i = 0;i < cells.size();++i)
+            {
+                std::size_t begin = positions[i];
+                std::size_t count = 0;
+
+                while(positions[i] < text[i].size() && count < widths_[i])
+                {
+                    positions[i] = next_character(text[i],positions[i]);
+                    ++count;
+                }
+
+                output_.write(" ");
+                output_.write(std::string_view(text[i]).substr(begin,positions[i] - begin));
+                output_.write(std::string(widths_[i] - count,' '));
+                output_.write(" |");
+                remaining = remaining || positions[i] < text[i].size();
+            }
+
+            output_.write("\n");
+        } while(remaining);
+    }
+
+    void finish(std::uint64_t count,bool show_count)
+    {
+        if(!interactive_)
+            return;
+
+        border();
+
+        if(show_count)
+        {
+            output_.write(std::to_string(count));
+            output_.write(count == 1 ? " row in set\n" : " rows in set\n");
+        }
+    }
+};
+
+
+void validate_output_row(const row& values,const result_schema& columns)
+{
+    if(values.size() != columns.size())
+        throw db_error(error_code::internal_error,"output row has the wrong column count");
+
+    for(std::size_t i = 0;i < values.size();++i)
+        validate_output_value(values[i],columns[i].type,columns[i].nullable);
+}
+
+
+void write_query(output_writer& output,bool interactive,query_result& query)
+{
+    const result_schema& stored = query.rows.schema();
+
+    if(query.columns.empty() || query.columns.size() != stored.size())
+        throw db_error(error_code::internal_error,"invalid output schema");
+
+    std::vector<output_cell> headers;
+
+    for(std::size_t i = 0;i < query.columns.size();++i)
+    {
+        const result_column& column = query.columns[i];
+
+        if(column.label != stored[i].label || column.type != stored[i].type || column.nullable != stored[i].nullable)
+            throw db_error(error_code::internal_error,"output schema differs from its spool");
+
+        headers.push_back({column.label,true});
+    }
+
+    std::optional<row> values = query.rows.next();
+
+    if(values)
+        validate_output_row(*values,query.columns);
+
+    output_table table(output,interactive,headers);
+    std::uint64_t count = 0;
+
+    while(values)
+    {
+        if(count == std::numeric_limits<std::uint64_t>::max())
+            throw db_error(error_code::resource_limit,"output row count exhausted");
+
+        validate_output_row(*values,query.columns);
+        std::vector<output_cell> cells;
+
+        for(const value& input : *values)
+            cells.push_back(format_value(input));
+
+        table.write_row(cells);
+        ++count;
+        values = query.rows.next();
+    }
+
+    query.rows.finalize();
+    table.finish(count,true);
+}
+
+
+std::string column_type_name(const column_schema& column)
+{
+    switch(column.type)
+    {
+        case data_type::INT: return "INT";
+        case data_type::FLOAT: return "FLOAT";
+        case data_type::VARCHAR: return "VARCHAR(" + std::to_string(column.max_length) + ")";
+    }
+
+    throw db_error(error_code::internal_error,"invalid described column type");
+}
+
+
+std::string described_columns(const table_schema& table,const std::vector<column_id>& ids)
+{
+    if(ids.empty())
+        throw db_error(error_code::internal_error,"empty described key");
+
+    std::string result;
+
+    for(column_id id : ids)
+    {
+        const column_schema * found = nullptr;
+
+        for(const column_schema& column : table.columns)
+            if(column.id == id)
+                found = &column;
+
+        if(!found)
+            throw db_error(error_code::internal_error,"missing described key column");
+
+        if(!result.empty())
+            result += ", ";
+
+        result += found->name;
+    }
+
+    return result;
+}
+
+
+std::string key_declaration(const std::string& kind,const std::string& name,const std::string& columns)
+{
+    return kind + " " + name + "(" + columns + ")";
+}
+
+
+void write_description(output_writer& output,bool interactive,const describe_result& description)
+{
+    const table_schema& schema = description.table;
+
+    if(schema.columns.empty())
+        throw db_error(error_code::internal_error,"described table has no columns");
+
+    std::vector<std::vector<output_cell>> fields;
+    std::vector<std::string> declarations;
+
+    for(const column_schema& column : schema.columns)
+    {
+        bool nullable = column_nullable(schema,column);
+        output_cell default_value{"NULL",false};
+
+        if(column.has_default)
+        {
+            validate_output_value(column.default_value,column.type,nullable);
+            default_value = format_value(column.default_value);
+        }
+
+        fields.push_back({{column.name,true},{column_type_name(column),true},
+            {nullable ? "YES" : "NO",true},std::move(default_value)});
+    }
+
+    if(schema.primary_key)
+        declarations.push_back(key_declaration("PRIMARY KEY",schema.primary_key->name,
+            described_columns(schema,schema.primary_key->columns)) + ";");
+
+    for(const foreign_key_schema& key : schema.foreign_keys)
+    {
+        const table_schema * parent = key.parent_table == schema.id ? &schema : nullptr;
+
+        for(const table_schema& referenced : description.referenced_tables)
+            if(referenced.id == key.parent_table)
+                parent = &referenced;
+
+        if(!parent || key.child_columns.size() != key.parent_columns.size())
+            throw db_error(error_code::internal_error,"missing described foreign-key target");
+
+        declarations.push_back(key_declaration("FOREIGN KEY",key.name,described_columns(schema,key.child_columns)) +
+            " REFERENCES " + parent->name + "(" + described_columns(*parent,key.parent_columns) + ");");
+    }
+
+    for(const index_schema& index : schema.indexes)
+        if(index.origin == index_origin::unique)
+            declarations.push_back(key_declaration("UNIQUE",index.name,described_columns(schema,index.columns)) + ";");
+
+    for(const index_schema& index : schema.indexes)
+        if(index.origin == index_origin::explicit_index)
+            declarations.push_back(key_declaration("INDEX",index.name,described_columns(schema,index.columns)) + ";");
+
+    output_table table(output,interactive,{{"Field",true},{"Type",true},{"Null",true},{"Default",true}});
+
+    for(const std::vector<output_cell>& field : fields)
+        table.write_row(field);
+
+    table.finish(0,false);
+
+    if(!declarations.empty())
+        output.write("\n");
+
+    for(const std::string& declaration : declarations)
+    {
+        output.write(declaration);
+        output.write("\n");
+    }
+}
+
+
+class output_dispatch
+{
+private:
+    output_writer& output_;
+    bool interactive_;
+
+public:
+    output_dispatch(output_writer& output,bool interactive)
+        : output_(output),interactive_(interactive)
+    {
+    }
+
+    void operator()(command_result&)
+    {
+        if(interactive_)
+            output_.write("Query OK\n");
+    }
+
+    void operator()(affected_rows_result& result)
+    {
+        if(interactive_)
+        {
+            output_.write(std::to_string(result.rows));
+            output_.write(result.rows == 1 ? " row affected\n" : " rows affected\n");
+            return;
+        }
+
+        output_.write("rows\n");
+        output_.write(std::to_string(result.rows));
+        output_.write("\n");
+    }
+
+    void operator()(query_result& result)
+    {
+        write_query(output_,interactive_,result);
+    }
+
+    void operator()(describe_result& result)
+    {
+        write_description(output_,interactive_,result);
+    }
+};
+
+
+void write_outcome(std::ostream& stream,statement_outcome& outcome,bool interactive)
+{
+    output_cleanup cleanup(outcome);
+    output_writer output(stream,interactive);
+
+    if(failure_info * failure = std::get_if<failure_info>(&outcome))
+    {
+        output.write(interactive ? "ERROR: " : "!ERROR\n");
+        output.write(output_message(failure->code));
+
+        if(interactive && failure->fatal)
+            output.write(" (fatal)");
+
+        output.write("\n");
+    }
+    else
+        std::visit(output_dispatch(output,interactive),std::get<statement_result>(outcome));
+
+    if(!interactive)
+        output.write("@\n");
+
+    output.flush();
+}
+
+} // namespace
+
+
+void write_batch(std::ostream& output,statement_outcome& outcome)
+{
+    write_outcome(output,outcome,false);
+}
+
+
+void write_interactive(std::ostream& output,statement_outcome& outcome)
+{
+    write_outcome(output,outcome,true);
+}
 
 }

@@ -211,6 +211,7 @@ public:
     result_spool(result_spool&&) noexcept;
     result_spool& operator=(result_spool&&) = delete;
 
+    const result_schema& schema() const noexcept;
     void append(const row& values);
     void seal();
     [[nodiscard]] std::optional<row> next();
@@ -281,7 +282,12 @@ struct query_result
     result_spool rows;
 };
 // Keep an owned schema snapshot; formatter handles the DESC-specific layout.
-struct describe_result { table_schema table; };
+struct describe_result
+{
+    table_schema table;
+    // Owned parent snapshots let the formatter resolve foreign-key names offline.
+    std::vector<table_schema> referenced_tables{};
+};
 
 using statement_result = std::variant<command_result, affected_rows_result,
                                       query_result, describe_result>;

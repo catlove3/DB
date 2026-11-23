@@ -23,7 +23,7 @@ CTest 包含 `unit_statement_reader`（拆句与输入错误）、`unit_sql_gram
 
 ANTLR 生成代码作为 `db_parser` 的公开依赖，供 AST 转换成员使用。`parser::parse_one()` 已覆盖当前 `SQL.g4` 的全部语句：数据库命令、建表及约束、INSERT/UPDATE/DELETE/LOAD、所有 ALTER 分支，以及带聚合、分组排序、LIMIT/OFFSET 和嵌套子查询的 SELECT。独立 NULL 和注释转换为无操作节点。词法及语法错误通过 `db_error` 返回一基行列位置，不直接打印。AST 保留名字、数值和字符串原文；名称解析、类型及约束检查、SQL 执行属于后续层，CLI 尚未使用这套解析流程。
 
-绑定数据结构位于 `include/db/execution/bound.h`，解析 AST 位于 `include/db/parser/ast.h`。`src/execution/execution.cpp` 已实现字面量转换、完整语法的 visitor 绑定及静态语义检查；绑定只读取目录快照，不打开记录文件。SeqScan、Filter、Projection 已实现，共用 executor 生命周期；Filter 的列映射和子查询由 filter_context 接入规划层提供的列解析器/执行器工厂。mutation_service 已实现基础行插入、更新、删除及执行进度记录，索引维护和主外键检查尚未接入。result_spool 和 rid_spool 已实现有内存预算的暂存、封存、读取和清理；rid_spool 按页号、槽号排序去重，供扫描结束后修改目标记录。两者超预算均报错，尚不支持磁盘溢出；formatter 仍为接口声明，CLI 尚未接入 SQL 执行。`unit_execution` 覆盖绑定、查询流水线、基础行修改、结果暂存与错误路径；绑定成功不代表相应存储操作已实现。
+绑定数据结构位于 `include/db/execution/bound.h`，解析 AST 位于 `include/db/parser/ast.h`。`src/execution/execution.cpp` 已实现字面量转换、完整语法的 visitor 绑定及静态语义检查；绑定只读取目录快照，不打开记录文件。SeqScan、Filter、Projection 已实现，共用 executor 生命周期；Filter 的列映射和子查询由 filter_context 接入规划层提供的列解析器/执行器工厂。mutation_service 已实现基础行插入、更新、删除及执行进度记录，索引维护和主外键检查尚未接入。result_spool 和 rid_spool 已实现有内存预算的暂存、封存、读取和清理；rid_spool 按页号、槽号排序去重，供扫描结束后修改目标记录。两者超预算均报错，尚不支持磁盘溢出；批处理及交互 formatter 已实现，CLI 尚未接入 SQL 执行。`unit_execution` 覆盖绑定、查询流水线、基础行修改、结果暂存与错误路径；绑定成功不代表相应存储操作已实现。
 
 `engine` 已提供库接口：数据目录独占锁、初始化及受控重置、库表命令、单表查询（含 LIMIT/OFFSET 和相关子查询）、INSERT/UPDATE/DELETE、失败分类和显式关闭。查询结果独立于引擎持有；UPDATE/DELETE 先收集并封存 RID 再修改。重置和 DROP DATABASE 只清理目录登记的文件，保留无关文件。连接、聚合、排序、索引/主外键维护、LOAD 尚未实现，会明确返回 `feature_unsupported`。`unit_engine` 覆盖重启、进程锁、预算拒绝及写入/清理/关闭故障。
 
