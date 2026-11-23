@@ -27,6 +27,8 @@ ANTLR 生成代码作为 `db_parser` 的公开依赖，供 AST 转换成员使�
 
 `engine` 已提供库接口：数据目录独占锁、初始化及受控重置、库表命令、单表查询（含 LIMIT/OFFSET 和相关子查询）、INSERT/UPDATE/DELETE、失败分类和显式关闭。查询结果独立于引擎持有；UPDATE/DELETE 先收集并封存 RID 再修改。重置和 DROP DATABASE 只清理目录登记的文件，保留无关文件。连接、聚合、排序、索引/主外键维护、LOAD 尚未实现，会明确返回 `feature_unsupported`。`unit_engine` 覆盖重启、进程锁、预算拒绝及写入/清理/关闭故障。
 
+`write_batch` 输出 CSV、固定错误消息和 `@` 结束符；`write_interactive` 输出表格和行数，两者均在输出完成后刷新并检查流状态。FLOAT 固定两位小数，DESC 输出字段及约束声明；查询 spool 在成功结束符之前清理，输出失败不会追加第二个错误块。`unit_formatter` 校验协议、流状态保留、写入/刷新失败，并逐字对照 `examples/mvp.expected`。
+
 规划／优化层已加入[开发任务书](docs/DEVELOPMENT_PLAN.zh-CN.md#query-planning)，引擎目前通过独立工厂组装固定执行流水线。后续再提取正式计划对象，逐步加入安全规则、索引选择、连接优化与成本估算，保留现有绑定及执行器接口。
 
 交互输入 `exit` 或读到 EOF 会正常退出。批处理检查可运行：
