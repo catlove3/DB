@@ -59,14 +59,26 @@ target_include_directories(db_parser PUBLIC "${PROJECT_SOURCE_DIR}/include")
 target_link_libraries(db_parser PUBLIC db_common db_sql_grammar)
 idbs_configure_target(db_parser)
 
+add_library(db_execution STATIC src/execution/execution.cpp)
+target_include_directories(db_execution PUBLIC "${PROJECT_SOURCE_DIR}/include")
+target_link_libraries(db_execution PUBLIC db_parser db_catalog)
+idbs_configure_target(db_execution)
+
 add_executable(mydb src/main.cpp)
-target_link_libraries(mydb PRIVATE db_common db_storage)
+target_link_libraries(mydb PRIVATE db_execution)
 idbs_configure_target(mydb)
 
-# Add index/execution libraries when they have real sources.
+# Add the index library when it has sources. Execution implements literal binding;
+# linking it does not yet connect the CLI to engine::execute_sql.
 # db_parser exposes the generated grammar through its public headers.
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(unit_execution tests/unit/test_execution.cpp)
+    target_link_libraries(unit_execution PRIVATE db_execution)
+    idbs_configure_target(unit_execution)
+    add_test(NAME unit_execution COMMAND unit_execution)
+    set_tests_properties(unit_execution PROPERTIES TIMEOUT 30)
+
     add_executable(unit_statement_ast tests/unit/test_statement_ast.cpp)
     target_link_libraries(unit_statement_ast PRIVATE db_parser)
     idbs_configure_target(unit_statement_ast)

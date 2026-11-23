@@ -540,6 +540,596 @@ std::uint64_t binding_visitor::parse_unsigned_count(const integer_literal& node)
     return result;
 }
 
+void binding_visitor::visit(const create_database_statement& node)
+{
+    for(const database_info& database : catalog_.list_databases())
+        if(database.name == node.name.text)
+            fail(error_code::object_exists,"database already exists",node.name.position);
+    result_.emplace<bound_statement>(bound_create_database{node.name.text});
+}
+
+void binding_visitor::visit(const show_tables_statement& node)
+{
+    require_database(node.position);
+    result_.emplace<bound_statement>(bound_show_tables{});
+}
+
+void binding_visitor::visit(const show_indexes_statement& node)
+{
+    bound_show_indexes result;
+    result.database = require_database(node.position);
+    for(const table_info& table : catalog_.list_tables())
+        result.tables.push_back({result.database,catalog_.describe_table(table.id)});
+    result_.emplace<bound_statement>(std::move(result));
+}
+
+void binding_visitor::visit(const select_statement& node)
+{
+    require_database(node.position);
+    bound_select query;
+    for(const sql_name& name : node.tables)
+        query.tables.push_back(resolve_table(name));
+    if(query.tables.empty())
+        fail(error_code::invalid_argument,"SELECT needs a source table",node.position);
+    scopes_.push_back(query_scope{query.tables});
+    query.where = bind_conditions(node.conditions);
+    for(const node_ptr<expression>& selector : node.selectors)
+    {
+        if(dynamic_cast<const wildcard_expression*>(selector.get()))
+        {
+            std::vector<bound_selector> expanded = expand_wildcard();
+            query.projection.insert(query.projection.end(),expanded.begin(),expanded.end());
+        }
+        else
+            query.projection.push_back(bind_selector(*selector));
+    }
+    for(const bound_selector& selector : query.projection)
+        query.columns.push_back(describe_selector(selector));
+    if(node.group_by)
+        query.group_by = resolve_column(*node.group_by);
+    if(node.order_by)
+        query.order_by = bind_node<bound_order>(*node.order_by);
+    if(node.limit)
+        query.limit = bind_node<bound_limit>(*node.limit);
+    validate_grouping(query,node.position);
+    scopes_.pop_back();
+    result_.emplace<bound_statement>(std::move(query));
+}
+
+void binding_visitor::visit(const insert_statement& node)
+{
+    bound_insert result;
+    result.table = resolve_table(node.table);
+    for(const node_list<literal>& inputs : node.rows)
+    {
+        if(inputs.size() != result.table.schema.columns.size())
+            fail(error_code::invalid_argument,"INSERT must supply every column",node.position);
+        row values;
+        for(std::size_t i = 0;i < inputs.size();++i)
+        {
+            const column_schema& column = result.table.schema.columns[i];
+            value input = bind_node<value>(*inputs[i]);
+            validate_value(input,column.type,column.max_length,
+                           column_nullable(result.table.schema,column),inputs[i]->position);
+            values.push_back(std::move(input));
+        }
+        result.rows.push_back(std::move(values));
+    }
+    result_.emplace<bound_statement>(std::move(result));
+}
+
+void binding_visitor::visit(const update_statement& node)
+{
+    bound_update result;
+    result.table = resolve_table(node.table);
+    scopes_.push_back(query_scope{{result.table}});
+    std::vector<std::size_t> ordinals;
+    for(const assignment& item : node.assignments)
+    {
+        std::size_t ordinal = resolve_table_column(result.table.schema,item.column);
+        if(std::find(ordinals.begin(),ordinals.end(),ordinal) != ordinals.end())
+            fail(error_code::invalid_argument,"duplicate SET column",item.column.position);
+        ordinals.push_back(ordinal);
+    }
+    // Bind every WHERE before converting assignment values.
+    result.where = bind_conditions(node.conditions);
+    for(std::size_t i = 0;i < node.assignments.size();++i)
+    {
+        const assignment& item = node.assignments[i];
+        const column_schema& column = result.table.schema.columns[ordinals[i]];
+        value replacement = bind_node<value>(*item.replacement);
+        bool nullable = column_nullable(result.table.schema,column);
+        validate_value(replacement,column.type,column.max_length,nullable,item.replacement->position);
+        result.assignments.push_back({{result.table.schema.id,ordinals[i],column.type,nullable,0,0},std::move(replacement)});
+    }
+    scopes_.pop_back();
+    result_.emplace<bound_statement>(std::move(result));
+}
+
+void binding_visitor::visit(const delete_statement& node)
+{
+    bound_delete result;
+    result.table = resolve_table(node.table);
+    scopes_.push_back(query_scope{{result.table}});
+    result.where = bind_conditions(node.conditions);
+    scopes_.pop_back();
+    result_.emplace<bound_statement>(std::move(result));
+}
+
+void binding_visitor::visit(const load_statement& node)
+{
+    bound_load result;
+    result.table = resolve_table(node.table);
+    std::string path = std::get<std::string>(bind_node<value>(node.path));
+    result.delimiter = std::get<std::string>(bind_node<value>(node.delimiter));
+    if(path.empty() || path.find('\0') != std::string::npos)
+        fail(error_code::invalid_argument,"invalid input path",node.path.position);
+    if(result.delimiter.empty())
+        fail(error_code::invalid_argument,"empty input delimiter",node.delimiter.position);
+    result.input_path = path;
+    result_.emplace<bound_statement>(std::move(result));
+}
+
+void binding_visitor::visit(const value_list_expression& node)
+{
+    std::vector<value> values;
+    for(const node_ptr<literal>& input : node.values)
+        values.push_back(bind_node<value>(*input));
+    result_.emplace<std::vector<value>>(std::move(values));
+}
+
+void binding_visitor::visit(const in_predicate& node)
+{
+    bound_in result;
+    result.column = resolve_column(node.left);
+    node_result right = dispatch(*node.right);
+    if(std::vector<value> * values = std::get_if<std::vector<value>>(&right))
+    {
+        for(const value& input : *values)
+            validate_comparison(result.column,bound_operand{input},node.position);
+        result.right = std::move(*values);
+    }
+    else if(bound_subquery * query = std::get_if<bound_subquery>(&right))
+    {
+        bound_operand operand = std::move(*query);
+        validate_comparison(result.column,operand,node.position);
+        result.right = std::move(std::get<bound_subquery>(operand));
+    }
+    else
+        fail(error_code::invalid_argument,"IN needs a value list or subquery",node.position);
+    result_.emplace<bound_predicate>(std::move(result));
+}
+
+void binding_visitor::visit(const like_predicate& node)
+{
+    bound_column column = resolve_column(node.left);
+    if(column.type != data_type::VARCHAR)
+        fail(error_code::type_mismatch,"LIKE needs a string column",node.position);
+    std::string pattern = std::get<std::string>(bind_node<value>(node.pattern));
+    result_.emplace<bound_predicate>(bound_like{column,std::move(pattern)});
+}
+
+void binding_visitor::visit(const limit_clause& node)
+{
+    bound_limit result;
+    result.count = parse_unsigned_count(node.count);
+    if(node.offset)
+        result.offset = parse_unsigned_count(*node.offset);
+    result_.emplace<bound_limit>(result);
+}
+
+void binding_visitor::visit(const varchar_type& node)
+{
+    std::uint64_t width = parse_unsigned_count(node.max_length);
+    if(width == 0 || width > 65535)
+        fail(error_code::value_out_of_range,"VARCHAR width must be within 1..65535",node.max_length.position);
+    result_.emplace<bound_type>(bound_type{data_type::VARCHAR,static_cast<std::uint32_t>(width)});
+}
+
+void binding_visitor::visit(const column_declaration& node)
+{
+    column_definition column;
+    column.name = node.name.text;
+    bound_type type = bind_node<bound_type>(*node.type);
+    column.type = type.type;
+    column.max_length = type.max_length;
+    if(node.not_null)
+    {
+        bind_node<not_null_result>(*node.not_null);
+        column.nullable = false;
+    }
+    if(node.default_value)
+    {
+        column.has_default = true;
+        column.default_value = bind_node<value>(*node.default_value);
+        validate_value(column.default_value,column.type,column.max_length,column.nullable,node.default_value->position);
+    }
+    result_.emplace<column_definition>(std::move(column));
+}
+
+void binding_visitor::visit(const drop_database_statement& node)
+{
+    result_.emplace<bound_statement>(bound_drop_database{resolve_database(node.name)});
+}
+
+void binding_visitor::visit(const use_database_statement& node)
+{
+    result_.emplace<bound_statement>(bound_use_database{resolve_database(node.name)});
+}
+
+void binding_visitor::visit(const show_databases_statement&)
+{
+    result_.emplace<bound_statement>(bound_show_databases{});
+}
+
+void binding_visitor::visit(const noop_statement&)
+{
+    result_.emplace<bound_statement>(bound_noop{});
+}
+
+void binding_visitor::visit(const describe_table_statement& node)
+{
+    result_.emplace<bound_statement>(bound_describe_table{resolve_table(node.table)});
+}
+
+void binding_visitor::visit(const integer_literal& node)
+{
+    result_.emplace<value>(binder{}.bind_literal(node));
+}
+
+void binding_visitor::visit(const floating_literal& node)
+{
+    result_.emplace<value>(binder{}.bind_literal(node));
+}
+
+void binding_visitor::visit(const string_literal& node)
+{
+    result_.emplace<value>(binder{}.bind_literal(node));
+}
+
+void binding_visitor::visit(const null_literal& node)
+{
+    result_.emplace<value>(binder{}.bind_literal(node));
+}
+
+void binding_visitor::visit(const column_expression& node)
+{
+    result_.emplace<bound_column>(resolve_column(node.column));
+}
+
+void binding_visitor::visit(const wildcard_expression&)
+{
+    result_.emplace<wildcard_result>(wildcard_result{});
+}
+
+void binding_visitor::visit(const subquery_expression& node)
+{
+    result_.emplace<bound_subquery>(bind_subquery(*node.query));
+}
+
+void binding_visitor::visit(const integer_type&)
+{
+    result_.emplace<bound_type>(bound_type{data_type::INT,0});
+}
+
+void binding_visitor::visit(const floating_type&)
+{
+    result_.emplace<bound_type>(bound_type{data_type::FLOAT,0});
+}
+
+void binding_visitor::visit(const not_null_attribute&)
+{
+    result_.emplace<not_null_result>(not_null_result{});
+}
+
+void binding_visitor::visit(const default_attribute& node)
+{
+    result_.emplace<value>(bind_node<value>(*node.value));
+}
+
+void binding_visitor::visit(const count_expression& node)
+{
+    result_.emplace<bound_aggregate>(bind_aggregate(node,aggregate_function::count));
+}
+
+void binding_visitor::visit(const average_expression& node)
+{
+    result_.emplace<bound_aggregate>(bind_aggregate(node,aggregate_function::average));
+}
+
+void binding_visitor::visit(const maximum_expression& node)
+{
+    result_.emplace<bound_aggregate>(bind_aggregate(node,aggregate_function::maximum));
+}
+
+void binding_visitor::visit(const minimum_expression& node)
+{
+    result_.emplace<bound_aggregate>(bind_aggregate(node,aggregate_function::minimum));
+}
+
+void binding_visitor::visit(const sum_expression& node)
+{
+    result_.emplace<bound_aggregate>(bind_aggregate(node,aggregate_function::sum));
+}
+
+void binding_visitor::visit(const equal_predicate& node)
+{
+    result_.emplace<bound_predicate>(bind_comparison(node,comparison_operator::equal));
+}
+
+void binding_visitor::visit(const not_equal_predicate& node)
+{
+    result_.emplace<bound_predicate>(bind_comparison(node,comparison_operator::not_equal));
+}
+
+void binding_visitor::visit(const less_predicate& node)
+{
+    result_.emplace<bound_predicate>(bind_comparison(node,comparison_operator::less));
+}
+
+void binding_visitor::visit(const less_equal_predicate& node)
+{
+    result_.emplace<bound_predicate>(bind_comparison(node,comparison_operator::less_equal));
+}
+
+void binding_visitor::visit(const greater_predicate& node)
+{
+    result_.emplace<bound_predicate>(bind_comparison(node,comparison_operator::greater));
+}
+
+void binding_visitor::visit(const greater_equal_predicate& node)
+{
+    result_.emplace<bound_predicate>(bind_comparison(node,comparison_operator::greater_equal));
+}
+
+void binding_visitor::visit(const is_null_predicate& node)
+{
+    result_.emplace<bound_predicate>(bound_null_check{resolve_column(node.left),false});
+}
+
+void binding_visitor::visit(const is_not_null_predicate& node)
+{
+    result_.emplace<bound_predicate>(bound_null_check{resolve_column(node.left),true});
+}
+
+void binding_visitor::visit(const ascending_order& node)
+{
+    result_.emplace<bound_order>(bound_order{resolve_column(node.column),sort_direction::ascending});
+}
+
+void binding_visitor::visit(const descending_order& node)
+{
+    result_.emplace<bound_order>(bound_order{resolve_column(node.column),sort_direction::descending});
+}
+
+void binding_visitor::validate_key_name(const std::optional<sql_name>& name,bool index) const
+{
+    if(!name)
+        return;
+    const table_schema& table = definition_table_->schema;
+    if(index)
+    {
+        for(const index_schema& item : table.indexes)
+            if(item.name == name->text)
+                fail(error_code::object_exists,"index already exists: " + name->text,name->position);
+    }
+    else
+    {
+        if(table.primary_key && table.primary_key->name == name->text)
+            fail(error_code::object_exists,"constraint already exists: " + name->text,name->position);
+        for(const foreign_key_schema& item : table.foreign_keys)
+            if(item.name == name->text)
+                fail(error_code::object_exists,"constraint already exists: " + name->text,name->position);
+    }
+}
+
+void binding_visitor::visit(const index_declaration& node)
+{
+    validate_key_name(node.name,true);
+    bound_index_definition result;
+    if(node.name)
+        result.name = node.name->text;
+    result.columns = resolve_key_columns(definition_table_->schema,node.columns);
+    result_.emplace<bound_index_definition>(std::move(result));
+}
+
+void binding_visitor::visit(const unique_declaration& node)
+{
+    validate_key_name(node.name,true);
+    unique_result result;
+    if(node.name)
+        result.definition.name = node.name->text;
+    result.definition.columns = resolve_key_columns(definition_table_->schema,node.columns);
+    result_.emplace<unique_result>(std::move(result));
+}
+
+void binding_visitor::visit(const primary_key_declaration& node)
+{
+    if(definition_table_->schema.primary_key)
+        fail(error_code::primary_key_definition,"table already has a primary key",node.position);
+    validate_key_name(node.name,false);
+    bound_primary_key_definition result;
+    if(node.name)
+        result.name = node.name->text;
+    result.columns = resolve_key_columns(definition_table_->schema,node.columns);
+    result_.emplace<bound_primary_key_definition>(std::move(result));
+}
+
+void binding_visitor::validate_foreign_key(const bound_foreign_key_definition& definition,
+    source_position position) const
+{
+    const table_schema& child = definition_table_->schema;
+    const table_schema& parent = definition.references_self ? child : definition.parent_table->schema;
+    if(definition.child_columns.size() != definition.parent_columns.size())
+        fail(error_code::foreign_key_violation,"foreign key column counts differ",position);
+    std::vector<column_id> parent_ids;
+    for(std::size_t i = 0;i < definition.child_columns.size();++i)
+    {
+        const column_schema& left = child.columns[definition.child_columns[i]];
+        const column_schema& right = parent.columns[definition.parent_columns[i]];
+        if(left.type != right.type || left.max_length != right.max_length)
+            fail(error_code::foreign_key_violation,"foreign key column types differ",position);
+        parent_ids.push_back(right.id);
+    }
+    // Match the catalog's current FK contract: reference the full primary key.
+    if(!parent.primary_key || parent.primary_key->columns != parent_ids)
+        fail(error_code::foreign_key_violation,"foreign key must reference the parent primary key",position);
+}
+
+void binding_visitor::visit(const foreign_key_declaration& node)
+{
+    validate_key_name(node.name,false);
+    bound_foreign_key_definition result;
+    if(node.name)
+        result.name = node.name->text;
+    result.child_columns = resolve_key_columns(definition_table_->schema,node.columns);
+    result.references_self = node.parent_table.text == definition_table_->schema.name;
+    if(!result.references_self)
+        result.parent_table = resolve_table(node.parent_table);
+    const table_schema& parent = result.references_self ? definition_table_->schema : result.parent_table->schema;
+    result.parent_columns = resolve_key_columns(parent,node.parent_columns);
+    validate_foreign_key(result,node.position);
+    result_.emplace<bound_foreign_key_definition>(std::move(result));
+}
+
+void binding_visitor::visit(const create_table_statement& node)
+{
+    bound_create_table result;
+    result.database = require_database(node.position);
+    result.request.name = node.table.text;
+    for(const table_info& table : catalog_.list_tables())
+        if(table.name == node.table.text)
+            fail(error_code::object_exists,"table already exists",node.table.position);
+
+    for(const node_ptr<field_declaration>& field : node.fields)
+    {
+        if(const column_declaration * column = dynamic_cast<const column_declaration*>(field.get()))
+        {
+            for(const column_definition& previous : result.request.columns)
+                if(previous.name == column->name.text)
+                    fail(error_code::invalid_argument,"duplicate column name",column->name.position);
+            result.request.columns.push_back(bind_node<column_definition>(*column));
+        }
+    }
+    // Reuse catalog definition validation on a private snapshot. These provisional
+    // IDs are used only to validate schema/constraints; no allocator is published.
+    database_catalog scratch;
+    scratch.id = result.database;
+    definition_table_ = bound_table{result.database,from_definition(result.request,scratch)};
+    for(const node_ptr<field_declaration>& field : node.fields)
+    {
+        if(const primary_key_declaration * key = dynamic_cast<const primary_key_declaration*>(field.get()))
+        {
+            if(result.primary_key)
+                fail(error_code::primary_key_definition,"multiple primary keys",key->position);
+            result.primary_key = bind_node<bound_primary_key_definition>(*key);
+            primary_key_definition definition;
+            definition.name = result.primary_key->name;
+            for(const sql_name& column : key->columns)
+                definition.columns.push_back(column.text);
+            result.request.primary_key = std::move(definition);
+        }
+    }
+    scratch.next_object_id = 1;
+    definition_table_->schema = from_definition(result.request,scratch);
+    // Anonymous constraint names belong to the real catalog allocator at execution.
+    // Do not mistake a provisional generated name for an explicit SQL name.
+    if(result.primary_key && !result.primary_key->name)
+        definition_table_->schema.primary_key->name.clear();
+    for(const node_ptr<field_declaration>& field : node.fields)
+    {
+        if(const foreign_key_declaration * key = dynamic_cast<const foreign_key_declaration*>(field.get()))
+        {
+            bound_foreign_key_definition bound = bind_node<bound_foreign_key_definition>(*key);
+            for(const bound_foreign_key_definition& previous : result.foreign_keys)
+                if(bound.name && previous.name == bound.name)
+                    fail(error_code::object_exists,"duplicate constraint name",key->position);
+            foreign_key_definition definition;
+            definition.name = bound.name;
+            definition.parent_table = key->parent_table.text;
+            for(const sql_name& column : key->columns)
+                definition.child_columns.push_back(column.text);
+            for(const sql_name& column : key->parent_columns)
+                definition.parent_columns.push_back(column.text);
+            result.request.foreign_keys.push_back(std::move(definition));
+            result.foreign_keys.push_back(std::move(bound));
+        }
+    }
+    definition_table_.reset();
+    result_.emplace<bound_statement>(std::move(result));
+}
+
+void binding_visitor::visit(const add_key_statement& node)
+{
+    bound_table table = resolve_table(node.table);
+    definition_table_ = table;
+    node_result key = dispatch(*node.key);
+    if(bound_index_definition * definition = std::get_if<bound_index_definition>(&key))
+        result_.emplace<bound_statement>(bound_add_index{table,std::move(*definition)});
+    else if(bound_primary_key_definition * definition = std::get_if<bound_primary_key_definition>(&key))
+        result_.emplace<bound_statement>(bound_add_primary_key{table,std::move(*definition)});
+    else if(bound_foreign_key_definition * definition = std::get_if<bound_foreign_key_definition>(&key))
+        result_.emplace<bound_statement>(bound_add_foreign_key{table,std::move(*definition)});
+    else if(unique_result * definition = std::get_if<unique_result>(&key))
+        result_.emplace<bound_statement>(bound_add_unique{table,std::move(definition->definition)});
+    else
+        fail(error_code::internal_error,"invalid key binding result",node.position);
+    definition_table_.reset();
+}
+
+void binding_visitor::visit(const drop_index_statement& node)
+{
+    bound_table table = resolve_table(node.table);
+    for(const index_schema& index : table.schema.indexes)
+    {
+        if(index.name != node.name.text)
+            continue;
+        if(index.origin != index_origin::explicit_index)
+            fail(error_code::dependency_exists,"index is owned by a constraint",node.name.position);
+        result_.emplace<bound_statement>(bound_drop_index{table,index.id});
+        return;
+    }
+    fail(error_code::object_not_found,"index does not exist",node.name.position);
+}
+
+void binding_visitor::visit(const drop_primary_key_statement& node)
+{
+    bound_table table = resolve_table(node.table);
+    if(!table.schema.primary_key || (node.name && node.name->text != table.schema.primary_key->name))
+        fail(error_code::object_not_found,"primary key does not exist",node.position);
+    for(const table_info& other : catalog_.list_tables())
+        for(const foreign_key_schema& key : catalog_.describe_table(other.id).foreign_keys)
+            if(key.parent_table == table.schema.id)
+                fail(error_code::dependency_exists,"primary key is referenced by a foreign key",node.position);
+    result_.emplace<bound_statement>(bound_drop_primary_key{table,table.schema.primary_key->id});
+}
+
+void binding_visitor::visit(const drop_foreign_key_statement& node)
+{
+    bound_table table = resolve_table(node.table);
+    for(const foreign_key_schema& key : table.schema.foreign_keys)
+        if(key.name == node.name.text)
+        {
+            result_.emplace<bound_statement>(bound_drop_foreign_key{table,key.id});
+            return;
+        }
+    fail(error_code::object_not_found,"foreign key does not exist",node.name.position);
+}
+
+void binding_visitor::visit(const drop_table_statement& node)
+{
+    bound_table table = resolve_table(node.table);
+    for(const table_info& other : catalog_.list_tables())
+    {
+        if(other.id == table.schema.id)
+            continue;
+        for(const foreign_key_schema& key : catalog_.describe_table(other.id).foreign_keys)
+            if(key.parent_table == table.schema.id)
+                fail(error_code::dependency_exists,"table is referenced by a foreign key",node.position);
+    }
+    result_.emplace<bound_statement>(bound_drop_table{table});
+}
+
 } // namespace
 
 /*
@@ -649,6 +1239,29 @@ value binder::bind_literal(const literal& input) const
         "unknown literal type",
         context
     );
+}
+
+
+bound_statement binder::bind(const statement& ast,const database_manager& catalog) const
+{
+    try
+    {
+        binding_visitor visitor(catalog);
+        ast.accept(visitor);
+        return visitor.take_result();
+    }
+    catch(const db_error& error)
+    {
+        error_context context = error.context();
+        if(!context.line)
+        {
+            context.line = ast.position.line;
+            context.column = ast.position.column;
+        }
+        if(context.operation.empty())
+            context.operation = "bind";
+        throw db_error(error.code(),error.what(),context);
+    }
 }
 
 
