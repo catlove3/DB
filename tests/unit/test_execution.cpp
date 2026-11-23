@@ -524,6 +524,187 @@ void seq_scan_primary_key_schema()
     fixture.catalog->close();
 }
 
+struct executor_log
+{
+    int opens = 0;
+    int reads = 0;
+    int closes = 0;
+    bool active = false;
+    bool fail_open = false;
+    std::optional<std::size_t> fail_row;
+};
+
+class values_executor final : public executor
+{
+private:
+    result_schema columns_;
+    std::vector<row> rows_;
+    std::shared_ptr<executor_log> log_;
+    std::size_t position_ = 0;
+
+    void do_open() override
+    {
+        ++log_->opens;
+        log_->active = true;
+        if(log_->fail_open)
+            throw db_error(error_code::io_error,"injected open failure");
+    }
+
+    std::optional<row> do_next() override
+    {
+        ++log_->reads;
+        if(log_->fail_row && position_ == *log_->fail_row)
+            throw db_error(error_code::io_error,"injected read failure");
+        if(position_ == rows_.size())
+            return std::nullopt;
+        return rows_[position_++];
+    }
+
+    void do_close() noexcept override
+    {
+        ++log_->closes;
+        log_->active = false;
+    }
+
+public:
+    values_executor(result_schema columns,std::vector<row> rows,
+                    std::shared_ptr<executor_log> log)
+        : columns_(std::move(columns)),rows_(std::move(rows)),log_(std::move(log)) {}
+
+    ~values_executor() noexcept override { close(); }
+    const result_schema& schema() const noexcept override { return columns_; }
+};
+
+result_schema integer_schema()
+{
+    return {{"id",data_type::INT,true}};
+}
+
+std::unique_ptr<executor> values_input(std::vector<row> rows,
+    result_schema schema = integer_schema(),
+    std::shared_ptr<executor_log> log = std::make_shared<executor_log>())
+{
+    return std::make_unique<values_executor>(std::move(schema),std::move(rows),std::move(log));
+}
+
+bound_column filter_column(std::size_t ordinal = 0,data_type type = data_type::INT)
+{
+    bound_column result;
+    result.ordinal = ordinal;
+    result.type = type;
+    return result;
+}
+
+std::vector<row> collect_rows(executor& pipeline)
+{
+    pipeline.open();
+    std::vector<row> result;
+    while(std::optional<row> values = pipeline.next())
+        result.push_back(std::move(*values));
+    CHECK(!pipeline.next());
+    pipeline.close();
+    return result;
+}
+
+void filter_predicates()
+{
+    std::vector<row> inputs{{std::int32_t{-1}},{std::int32_t{0}},{std::int32_t{1}},{std::monostate{}}};
+    std::vector<comparison_operator> operations{
+        comparison_operator::equal,comparison_operator::not_equal,comparison_operator::less,
+        comparison_operator::less_equal,comparison_operator::greater,comparison_operator::greater_equal};
+    std::vector<std::vector<row>> expected{
+        {{std::int32_t{0}}},{{std::int32_t{-1}},{std::int32_t{1}}},{{std::int32_t{-1}}},
+        {{std::int32_t{-1}},{std::int32_t{0}}},{{std::int32_t{1}}},{{std::int32_t{0}},{std::int32_t{1}}}};
+    for(std::size_t i = 0;i < operations.size();++i)
+    {
+        bound_filter predicates;
+        predicates.emplace_back(bound_comparison{filter_column(),operations[i],value{std::int32_t{0}}});
+        filter_executor filter(values_input(inputs),std::move(predicates));
+        CHECK(collect_rows(filter) == expected[i]);
+    }
+    {
+        bound_filter predicates;
+        predicates.emplace_back(bound_comparison{filter_column(),comparison_operator::equal,value{std::monostate{}}});
+        filter_executor filter(values_input(inputs),std::move(predicates));
+        CHECK(collect_rows(filter).empty());
+    }
+    for(bool negated : {false,true})
+    {
+        bound_filter predicates;
+        predicates.emplace_back(bound_null_check{filter_column(),negated});
+        filter_executor filter(values_input(inputs),std::move(predicates));
+        std::vector<row> result = collect_rows(filter);
+        CHECK(result.size() == (negated ? 3 : 1));
+        if(!negated)
+            CHECK(std::holds_alternative<std::monostate>(result[0][0]));
+    }
+    {
+        bound_filter predicates;
+        predicates.emplace_back(bound_in{filter_column(),std::vector<value>{std::monostate{},std::int32_t{1},std::int32_t{1}}});
+        predicates.emplace_back(bound_comparison{filter_column(),comparison_operator::greater,value{std::int32_t{0}}});
+        filter_executor filter(values_input(inputs),std::move(predicates));
+        CHECK((collect_rows(filter) == std::vector<row>{{std::int32_t{1}}}));
+    }
+    {
+        result_schema schema{{"a",data_type::INT,true},{"b",data_type::INT,true}};
+        bound_filter predicates;
+        predicates.emplace_back(bound_comparison{filter_column(0),comparison_operator::less,filter_column(1)});
+        filter_executor filter(values_input({{std::int32_t{1},std::int32_t{2}},
+            {std::int32_t{2},std::int32_t{1}},{std::monostate{},std::int32_t{2}}},schema),std::move(predicates));
+        CHECK((collect_rows(filter) == std::vector<row>{{std::int32_t{1},std::int32_t{2}}}));
+    }
+    {
+        bound_filter predicates;
+        predicates.emplace_back(bound_comparison{filter_column(0,data_type::FLOAT),comparison_operator::greater,value{1.0}});
+        filter_executor filter(values_input({{1.01},{0.5},{std::monostate{}}},{{"d",data_type::FLOAT,true}}),std::move(predicates));
+        CHECK((collect_rows(filter) == std::vector<row>{{1.01}}));
+    }
+    {
+        filter_executor filter(values_input(inputs),{});
+        CHECK(collect_rows(filter) == inputs);
+    }
+}
+
+void filter_like()
+{
+    struct like_case { std::string input; std::string pattern; bool matches; };
+    std::vector<like_case> cases{
+        {"","",true},{"","%",true},{"","_",false},{"abc","a_c",true},
+        {"abc","a_",false},{"abc","%b%",true},{"abcbc","%bc",true},
+        {"abc","a%%c",true},{"abx","%bc",false},{"abc","abc%",true},
+        {"汉字","__",true},{"汉字","_",false},{"汉字","%字",true},
+        {"a\\b","a\\b",true},{std::string("a\0b",3),"a_b",true}};
+    for(const like_case& item : cases)
+    {
+        bound_filter predicates;
+        predicates.emplace_back(bound_like{filter_column(0,data_type::VARCHAR),item.pattern});
+        filter_executor filter(values_input({{item.input},{std::monostate{}}},{{"s",data_type::VARCHAR,true}}),std::move(predicates));
+        CHECK(collect_rows(filter).size() == (item.matches ? 1 : 0));
+    }
+}
+
+void projection_rows()
+{
+    result_schema input{{"id",data_type::INT,true},{"name",data_type::VARCHAR,true}};
+    result_schema output{input[1],input[0],input[1]};
+    output[0].label = "renamed";
+    projection_executor projection(values_input({{std::int32_t{1},std::string("a")},
+        {std::int32_t{2},std::monostate{}}},input),{1,0,1},output);
+    CHECK(projection.schema()[0].label == "renamed");
+    projection.open();
+    std::optional<row> first = projection.next();
+    CHECK((first == row{std::string("a"),std::int32_t{1},std::string("a")}));
+    (*first)[0] = std::string("changed");
+    CHECK(std::get<std::string>((*first)[2]) == "a"); // Duplicated cells own their values.
+    CHECK((projection.next() == row{std::monostate{},std::int32_t{2},std::monostate{}}));
+    CHECK(std::get<std::string>((*first)[2]) == "a");
+    CHECK(!projection.next() && !projection.next());
+    projection.close();
+    CHECK(projection.schema().size() == 3);
+    projection_executor empty(values_input({},input),{1,0},result_schema{input[1],input[0]});
+    CHECK(collect_rows(empty).empty() && empty.schema().size() == 2);
+}
+
 }
 
 int main()
@@ -538,6 +719,9 @@ int main()
         seq_scan_decode_failure();
         seq_scan_read_failure();
         seq_scan_primary_key_schema();
+        filter_predicates();
+        filter_like();
+        projection_rows();
         std::cout << "execution binding, pipeline and mutation tests passed\n";
         return 0;
     }

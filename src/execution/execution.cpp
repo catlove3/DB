@@ -1406,4 +1406,417 @@ std::optional<row> seq_scan_executor::do_next()
     return codec_.decode(next_->bytes);
 }
 
+namespace
+{
+
+void check_value_type(const value& input,data_type type)
+{
+    if(std::holds_alternative<std::monostate>(input))
+        return;
+    bool matches = (type == data_type::INT && std::holds_alternative<std::int32_t>(input)) ||
+                   (type == data_type::FLOAT && std::holds_alternative<double>(input)) ||
+                   (type == data_type::VARCHAR && std::holds_alternative<std::string>(input));
+    if(!matches)
+        throw db_error(error_code::type_mismatch,"predicate value has the wrong type");
+    if(const double * number = std::get_if<double>(&input))
+        if(!std::isfinite(*number))
+            throw db_error(error_code::value_out_of_range,"non-finite predicate value");
+}
+
+void check_comparison_operator(comparison_operator operation)
+{
+    switch(operation)
+    {
+        case comparison_operator::equal:
+        case comparison_operator::not_equal:
+        case comparison_operator::less:
+        case comparison_operator::less_equal:
+        case comparison_operator::greater:
+        case comparison_operator::greater_equal:
+            return;
+    }
+    throw db_error(error_code::invalid_argument,"invalid comparison operator");
+}
+
+truth_value compare_values(const value& left,const value& right,comparison_operator operation)
+{
+    if(std::holds_alternative<std::monostate>(left) || std::holds_alternative<std::monostate>(right))
+        return truth_value::unknown;
+    if(left.index() != right.index())
+        throw db_error(error_code::type_mismatch,"incompatible predicate values");
+    // Alternatives match, so variant ordering compares the contained values.
+    bool result = false;
+    switch(operation)
+    {
+        case comparison_operator::equal: result = left == right; break;
+        case comparison_operator::not_equal: result = left != right; break;
+        case comparison_operator::less: result = left < right; break;
+        case comparison_operator::less_equal: result = left <= right; break;
+        case comparison_operator::greater: result = left > right; break;
+        case comparison_operator::greater_equal: result = left >= right; break;
+    }
+    return result ? truth_value::true_value : truth_value::false_value;
+}
+
+// VARCHAR stores bytes. LIKE '_' consumes one valid UTF-8 code point;
+// invalid UTF-8 bytes remain individually matchable. Literals compare exactly.
+std::size_t next_character(const std::string& text,std::size_t position)
+{
+    unsigned char first = static_cast<unsigned char>(text[position]);
+    std::size_t length = first >= 0xc2 && first <= 0xdf ? 2 :
+                         first >= 0xe0 && first <= 0xef ? 3 :
+                         first >= 0xf0 && first <= 0xf4 ? 4 : 1;
+    if(length > text.size() - position)
+        return position + 1;
+    for(std::size_t i = 1;i < length;++i)
+    {
+        unsigned char byte = static_cast<unsigned char>(text[position + i]);
+        if(byte < 0x80 || byte > 0xbf)
+            return position + 1;
+    }
+    if(length >= 3)
+    {
+        unsigned char second = static_cast<unsigned char>(text[position + 1]);
+        if((first == 0xe0 && second < 0xa0) || (first == 0xed && second >= 0xa0) ||
+           (first == 0xf0 && second < 0x90) || (first == 0xf4 && second >= 0x90))
+            return position + 1;
+    }
+    return position + length;
+}
+
+bool like_matches(const std::string& text,const std::string& pattern)
+{
+    std::size_t input = 0;
+    std::size_t token = 0;
+    std::size_t star = std::string::npos;
+    std::size_t retry = 0;
+    while(input < text.size())
+    {
+        if(token < pattern.size() && pattern[token] == '%')
+        {
+            star = token++;
+            retry = input;
+        }
+        else if(token < pattern.size() && pattern[token] == '_')
+        {
+            input = next_character(text,input);
+            ++token;
+        }
+        else if(token < pattern.size() && pattern[token] == text[input])
+        {
+            ++token;
+            ++input;
+        }
+        else if(star != std::string::npos && retry < text.size())
+        {
+            retry = next_character(text,retry);
+            input = retry;
+            token = star + 1;
+        }
+        else
+            return false;
+    }
+    while(token < pattern.size() && pattern[token] == '%')
+        ++token;
+    return token == pattern.size();
+}
+
+// Explicit close while dynamic dispatch is still available, including on error.
+class subquery_guard
+{
+public:
+    std::unique_ptr<executor> pipeline;
+
+    explicit subquery_guard(std::unique_ptr<executor> input):pipeline(std::move(input))
+    {
+        if(!pipeline)
+            throw db_error(error_code::internal_error,"subquery factory returned a null executor");
+    }
+
+    ~subquery_guard() noexcept
+    {
+        pipeline->close();
+    }
+
+    subquery_guard(const subquery_guard&) = delete;
+    subquery_guard& operator=(const subquery_guard&) = delete;
+};
+
+void check_subquery_schema(const executor& pipeline,data_type type)
+{
+    if(pipeline.schema().size() != 1 || pipeline.schema()[0].type != type)
+        throw db_error(error_code::internal_error,"subquery executor schema does not match binding");
+}
+
+const value& single_value(const row& input,data_type type)
+{
+    if(input.size() != 1)
+        throw db_error(error_code::internal_error,"subquery returned a non-scalar row");
+    check_value_type(input[0],type);
+    return input[0];
+}
+
+} // namespace
+
+filter_executor::filter_executor(std::unique_ptr<executor> child,bound_filter predicates,
+    filter_context context)
+    : child_(std::move(child)),
+      predicates_(std::move(predicates)),
+      context_(std::move(context))
+{
+    if(!child_)
+        throw db_error(error_code::invalid_argument,"filter requires a child executor");
+    columns_ = child_->schema();
+    for(const bound_predicate& predicate : predicates_)
+    {
+        if(const bound_comparison * comparison = std::get_if<bound_comparison>(&predicate))
+        {
+            validate_column(comparison->left);
+            check_comparison_operator(comparison->operation);
+            if(const bound_column * column = std::get_if<bound_column>(&comparison->right))
+            {
+                validate_column(*column);
+                if(column->type != comparison->left.type)
+                    throw db_error(error_code::type_mismatch,"incompatible comparison columns");
+            }
+            else if(const value * literal_value = std::get_if<value>(&comparison->right))
+                check_value_type(*literal_value,comparison->left.type);
+            else
+                validate_subquery(std::get<bound_subquery>(comparison->right),comparison->left.type);
+        }
+        else if(const bound_null_check * check = std::get_if<bound_null_check>(&predicate))
+            validate_column(check->column);
+        else if(const bound_in * in = std::get_if<bound_in>(&predicate))
+        {
+            validate_column(in->column);
+            if(const std::vector<value> * values = std::get_if<std::vector<value>>(&in->right))
+            {
+                for(const value& input : *values)
+                    check_value_type(input,in->column.type);
+            }
+            else
+                validate_subquery(std::get<bound_subquery>(in->right),in->column.type);
+        }
+        else
+        {
+            const bound_like& like = std::get<bound_like>(predicate);
+            validate_column(like.column);
+            if(like.column.type != data_type::VARCHAR)
+                throw db_error(error_code::type_mismatch,"LIKE requires a string column");
+        }
+    }
+}
+
+filter_executor::~filter_executor() noexcept
+{
+    close();
+}
+
+const result_schema& filter_executor::schema() const noexcept
+{
+    return columns_;
+}
+
+void filter_executor::validate_column(const bound_column& column) const
+{
+    if(context_.resolve_column)
+        return; // Mapping validation belongs to the supplied planner/resolver.
+    if(column.source_index != 0 || column.scope_depth != 0)
+        throw db_error(error_code::invalid_argument,"nonlocal columns require a filter resolver");
+    if(column.ordinal >= columns_.size())
+        throw db_error(error_code::invalid_argument,"filter column is outside its input schema");
+    if(column.type != columns_[column.ordinal].type)
+        throw db_error(error_code::type_mismatch,"filter column type does not match its input");
+}
+
+void filter_executor::validate_subquery(const bound_subquery& query,data_type type) const
+{
+    if(!query.query || query.query->columns.size() != 1)
+        throw db_error(error_code::invalid_argument,"filter subquery must have one output column");
+    if(query.query->columns[0].type != type)
+        throw db_error(error_code::type_mismatch,"filter subquery has an incompatible type");
+    if(!context_.make_subquery)
+        throw db_error(error_code::invalid_argument,"filter subquery requires an executor factory");
+}
+
+value filter_executor::read_column(const bound_column& column,const row& input) const
+{
+    if(context_.resolve_column)
+    {
+        value result = context_.resolve_column(column,input);
+        check_value_type(result,column.type);
+        return result;
+    }
+    if(column.ordinal >= input.size())
+        throw db_error(error_code::internal_error,"filter input is missing a column");
+    check_value_type(input[column.ordinal],column.type);
+    return input[column.ordinal];
+}
+
+value filter_executor::read_operand(const bound_operand& operand,const row& input) const
+{
+    if(const bound_column * column = std::get_if<bound_column>(&operand))
+        return read_column(*column,input);
+    if(const value * literal_value = std::get_if<value>(&operand))
+        return *literal_value;
+    const bound_select& query = *std::get<bound_subquery>(operand).query;
+    subquery_guard child(context_.make_subquery(query,input));
+    data_type type = query.columns[0].type;
+    check_subquery_schema(*child.pipeline,type);
+    child.pipeline->open();
+    std::optional<row> first = child.pipeline->next();
+    if(!first)
+        return std::monostate{};
+    value result = single_value(*first,type);
+    if(child.pipeline->next())
+        throw db_error(error_code::invalid_argument,"scalar subquery returned more than one row");
+    return result;
+}
+
+truth_value filter_executor::evaluate(const bound_predicate& predicate,const row& input) const
+{
+    if(const bound_comparison * comparison = std::get_if<bound_comparison>(&predicate))
+    {
+        value left = read_column(comparison->left,input);
+        value right = read_operand(comparison->right,input);
+        return compare_values(left,right,comparison->operation);
+    }
+    if(const bound_null_check * check = std::get_if<bound_null_check>(&predicate))
+    {
+        bool is_null = std::holds_alternative<std::monostate>(read_column(check->column,input));
+        return is_null != check->negated ? truth_value::true_value : truth_value::false_value;
+    }
+    if(const bound_in * in = std::get_if<bound_in>(&predicate))
+    {
+        value left = read_column(in->column,input);
+        truth_value result = truth_value::false_value;
+        if(const std::vector<value> * values = std::get_if<std::vector<value>>(&in->right))
+        {
+            for(const value& candidate : *values)
+            {
+                truth_value match = compare_values(left,candidate,comparison_operator::equal);
+                if(match == truth_value::true_value)
+                    return match;
+                if(match == truth_value::unknown)
+                    result = match;
+            }
+        }
+        else
+        {
+            const bound_select& query = *std::get<bound_subquery>(in->right).query;
+            subquery_guard child(context_.make_subquery(query,input));
+            check_subquery_schema(*child.pipeline,in->column.type);
+            child.pipeline->open();
+            while(std::optional<row> candidate = child.pipeline->next())
+            {
+                truth_value match = compare_values(left,single_value(*candidate,in->column.type),comparison_operator::equal);
+                if(match == truth_value::true_value)
+                    return match;
+                if(match == truth_value::unknown)
+                    result = match;
+            }
+        }
+        return result;
+    }
+    const bound_like& like = std::get<bound_like>(predicate);
+    value input_value = read_column(like.column,input);
+    if(std::holds_alternative<std::monostate>(input_value))
+        return truth_value::unknown;
+    bool matches = like_matches(std::get<std::string>(input_value),like.pattern);
+    return matches ? truth_value::true_value : truth_value::false_value;
+}
+
+void filter_executor::do_open()
+{
+    child_->open();
+}
+
+std::optional<row> filter_executor::do_next()
+{
+    while(std::optional<row> input = child_->next())
+    {
+        if(input->size() != columns_.size())
+            throw db_error(error_code::internal_error,"filter row does not match its schema");
+        truth_value result = truth_value::true_value;
+        for(const bound_predicate& predicate : predicates_)
+        {
+            truth_value current = evaluate(predicate,*input);
+            if(current == truth_value::false_value)
+            {
+                result = current;
+                break;
+            }
+            if(current == truth_value::unknown)
+                result = current;
+        }
+        if(result == truth_value::true_value)
+            return input;
+    }
+    return std::nullopt;
+}
+
+void filter_executor::do_close() noexcept
+{
+    child_->close();
+}
+
+projection_executor::projection_executor(std::unique_ptr<executor> child,
+    std::vector<std::size_t> ordinals,result_schema columns)
+    : child_(std::move(child)),
+      ordinals_(std::move(ordinals)),
+      columns_(std::move(columns))
+{
+    if(!child_)
+        throw db_error(error_code::invalid_argument,"projection requires a child executor");
+    if(ordinals_.size() != columns_.size())
+        throw db_error(error_code::invalid_argument,"projection schema has the wrong column count");
+    const result_schema& input = child_->schema();
+    for(std::size_t i = 0;i < ordinals_.size();++i)
+    {
+        if(ordinals_[i] >= input.size())
+            throw db_error(error_code::invalid_argument,"projection column is outside its input schema");
+        if(columns_[i].type != input[ordinals_[i]].type ||
+           columns_[i].nullable != input[ordinals_[i]].nullable)
+            throw db_error(error_code::invalid_argument,"projection schema does not match selected column");
+    }
+}
+
+projection_executor::~projection_executor() noexcept
+{
+    close();
+}
+
+const result_schema& projection_executor::schema() const noexcept
+{
+    return columns_;
+}
+
+void projection_executor::do_open()
+{
+    child_->open();
+}
+
+std::optional<row> projection_executor::do_next()
+{
+    std::optional<row> input = child_->next();
+    if(!input)
+        return std::nullopt;
+    if(input->size() != child_->schema().size())
+        throw db_error(error_code::internal_error,"projection row does not match its schema");
+    row result;
+    result.reserve(ordinals_.size());
+    for(std::size_t ordinal : ordinals_)
+    {
+        check_value_type((*input)[ordinal],child_->schema()[ordinal].type);
+        result.push_back((*input)[ordinal]);
+    }
+    return result;
+}
+
+void projection_executor::do_close() noexcept
+{
+    child_->close();
+}
+
+
 }
