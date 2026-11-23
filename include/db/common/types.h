@@ -76,6 +76,14 @@ namespace db {
 		VARCHAR
 	};
 
+	// SQL predicates keep UNKNOWN separate from false; WHERE retains only true_value.
+	enum class truth_value
+	{
+		false_value,
+		true_value,
+		unknown
+	};
+
 	// Shared operation progress; callers keep this object even when a service throws.
 	enum class statement_phase
 	{

@@ -1,5 +1,6 @@
 #include <db/parser/parser.h>
 #include <db/common/error.h>
+#include <SQLLexer.h>
 #include <istream>
 #include <new>
 #include <utility>
