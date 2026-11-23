@@ -1819,4 +1819,163 @@ void projection_executor::do_close() noexcept
 }
 
 
+/*
+    CLASS : MUTATION SERVICE
+    docs:
+        All write paths use these methods and the caller's one statement_context.
+        Borrow table/values/ctx until return; do not own or close the table lease.
+        Before each row: preparing; immediately before physical writes: applying_row;
+        after a complete change: increment completed_rows, then between_rows.
+        Check encoding, business rules, resources and count overflow before writing.
+
+    methods:
+        insert : Encode a full row, insert, then return its RID and changed=true.
+        update : Get the old row and compare with the full replacement. Equal values
+                 return changed=false without writing/counting; NULL equals NULL here.
+        erase  : Get/validate the old row, erase it, then count the completed change.
+                 Missing records are errors; SQL zero rows comes from no target RIDs.
+
+    errors:
+        Planned business refusals preserve the current row and prior completed count.
+        An unproven physical write failure is fatal/unknown at the engine boundary.
+        S4: Implement validation, mutations and context transitions together.
+*/
+
+mutation_result mutation_service::insert(table_lease& table, const row& values, statement_context& ctx)
+{
+    ctx.phase = statement_phase::preparing;
+    record_file & records_ = table.records();
+    const row_codec & codec_ = table.codec();
+    record_bytes bytes_ = codec_.encode(values);
+    if(ctx.completed_rows == std::numeric_limits<std::uint64_t>::max())
+        throw db_error(
+            error_code::resource_limit,
+            "completed row count exhausted"
+        );
+
+    ctx.phase = statement_phase::applying_row;
+    rid id_ = records_.insert(bytes_);
+    ctx.completed_rows += 1;
+    ctx.phase = statement_phase::between_rows;
+    return {id_,true};
+}
+
+
+mutation_result mutation_service::update(table_lease& table, rid id, const row& replacement, statement_context& ctx)
+{
+    ctx.phase = statement_phase::preparing;
+    record_file & records_ = table.records();
+    const row_codec & codec_ = table.codec();
+    row old_ = codec_.decode(records_.get(id));
+    record_bytes bytes_ = codec_.encode(replacement);
+    if(old_ == replacement)
+    {
+        ctx.phase = statement_phase::between_rows;
+        return {id,false};
+    }
+    if(ctx.completed_rows == std::numeric_limits<std::uint64_t>::max())
+        throw db_error(
+            error_code::resource_limit,
+            "completed row count exhausted"
+        );
+
+    ctx.phase = statement_phase::applying_row;
+    records_.update(id,bytes_);
+    ctx.completed_rows += 1;
+    ctx.phase = statement_phase::between_rows;
+    return {id,true};
+}
+
+
+mutation_result mutation_service::erase(table_lease& table, rid id, statement_context& ctx)
+{
+    ctx.phase = statement_phase::preparing;
+    record_file & records_ = table.records();
+    const row_codec & codec_ = table.codec();
+    (void)codec_.decode(records_.get(id));
+    if(ctx.completed_rows == std::numeric_limits<std::uint64_t>::max())
+        throw db_error(
+            error_code::resource_limit,
+            "completed row count exhausted"
+        );
+
+    ctx.phase = statement_phase::applying_row;
+    records_.erase(id);
+    ctx.completed_rows += 1;
+    ctx.phase = statement_phase::between_rows;
+    return {id,true};
+}
+
+
+
+
+
+/*
+    CLASS : RESULT SPOOL / RID SPOOL
+    docs:
+        Own bounded staging data, never references into a table or page.
+        Step 4 supports memory staging only; excess budget -> resource_limit.
+        Account for container/string storage as well as payload before allocation.
+        Add disk spill, temporary-directory ownership and quotas in Step 8.
+
+    methods:
+        append             : Building state only; copy input, preserving result order.
+        seal               : Finish result preparation before publishing any output.
+        seal_sorted_unique : Sort/deduplicate RIDs before any UPDATE/DELETE mutation.
+        next               : Sealed only; return owned data; stable nullopt at EOF.
+        finalize           : Explicit idempotent cleanup; report failures before @ or
+                             a successful DML result. Destructors only provide fallback.
+
+    ownership:
+        Constructors own schema/options and begin in building state.
+        Move construction transfers ownership; moved-from objects may only destruct.
+        Copying and move assignment are disabled. No database leases are retained.
+
+    implementation:
+        S3/S4: Implement storage, byte accounting and lifecycle checks together.
+        Constructors, destructors and all operational methods are only declared.
+*/
+
+/*
+    CLASS : ENGINE
+    docs:
+        Own options and, once implemented, the data-root lock and storage/catalog stack.
+        Normal construction loads an existing root; initialize is a separate action.
+        Construct into ready only after all startup checks and resources succeed.
+        Never report success for an unsupported AST or empty implementation.
+
+    methods:
+        initialize   : Validate root/ownership, lock it, initialize or reset only owned
+                       data. Preserve unrelated files; never recursively delete the root.
+        use_database : Resolve CLI -d just like USE, keeping catalog as session owner.
+        execute_sql  : Create one ctx, parse/bind/execute/seal, return an owned outcome.
+                       Before UPDATE/DELETE, finish collecting RID targets and close scan.
+                       Convert errors using code AND phase; preserve completed prefixes
+                       and metadata_published. Poison on unknown writes or fatal errors.
+        state        : Inspect ready/poisoned/closed without I/O.
+        shutdown     : Release results/scans/leases, close through database_manager/BPM,
+                       release lock, then become closed. Explicitly report close failures.
+
+    implementation:
+        S5/S6: Add storage owners and the parse/bind/execute/error conversion boundary.
+        S6/S7: Implement startup locking, empty-root initialization and controlled reset.
+        All methods are only declared; CLI must not call them before implementation.
+        Import remains Step 8 and has no entry point in this header yet.
+*/
+
+/*
+    FUNCTIONS : WRITE BATCH / WRITE INTERACTIVE
+    docs:
+        Borrow output and consume a prepared outcome once; never query/mutate storage.
+        Batch commands print @; mutations print rows/count/@; queries always print a
+        header even when empty. FLOAT displays two decimals; NULL is a separate token.
+        Map errors to fixed messages by code; raw context belongs on stderr.
+        Finalize result staging before @, flush each block, and check stream state.
+        Handle both throwing streams and badbit/failbit without exceptions.
+        Output failures escape to CLI and cause nonzero exit; do not append another
+        error block or imply rollback after a DML result was already committed.
+        Interactive display uses the same outcome, with no batch-mode prompt leakage.
+        S6: Implement formatting, finalization and checked flush; no bodies exist yet.
+*/
+
 }

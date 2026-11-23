@@ -705,6 +705,349 @@ void projection_rows()
     CHECK(collect_rows(empty).empty() && empty.schema().size() == 2);
 }
 
+void wrapper_validation_and_lifecycle()
+{
+    expect_scan_error(error_code::invalid_argument,[]{filter_executor filter(nullptr,{});});
+    expect_scan_error(error_code::invalid_argument,[]{projection_executor projection(nullptr,{},{});});
+    expect_scan_error(error_code::invalid_argument,[]{projection_executor projection(values_input({}),{1},integer_schema());});
+    expect_scan_error(error_code::invalid_argument,[]{projection_executor projection(values_input({}),{0},{});});
+    expect_scan_error(error_code::invalid_argument,[]{projection_executor projection(values_input({}),{0},{{"s",data_type::VARCHAR,true}});});
+    expect_scan_error(error_code::invalid_argument,[]{projection_executor projection(values_input({}),{0},{{"id",data_type::INT,false}});});
+    expect_scan_error(error_code::invalid_argument,[]{
+        bound_filter predicates;
+        predicates.emplace_back(bound_comparison{filter_column(),comparison_operator::equal,value{std::monostate{}}});
+        predicates.emplace_back(bound_null_check{filter_column(99),false});
+        filter_executor filter(values_input({}),std::move(predicates));
+    });
+    expect_scan_error(error_code::type_mismatch,[]{
+        bound_filter predicates;
+        predicates.emplace_back(bound_in{filter_column(),std::vector<value>{std::string("wrong")}});
+        filter_executor filter(values_input({}),std::move(predicates));
+    });
+    expect_scan_error(error_code::invalid_argument,[]{
+        bound_column column = filter_column();
+        column.source_index = 1;
+        bound_filter predicates;
+        predicates.emplace_back(bound_null_check{column,false});
+        filter_executor filter(values_input({}),std::move(predicates));
+    });
+
+    for(int failure = 0;failure < 3;++failure)
+    {
+        std::shared_ptr<executor_log> log = std::make_shared<executor_log>();
+        log->fail_open = failure == 1;
+        if(failure == 2)
+            log->fail_row = 0;
+        {
+            std::unique_ptr<executor> filter = std::make_unique<filter_executor>(values_input({{std::int32_t{1}}},integer_schema(),log),bound_filter{});
+            projection_executor projection(std::move(filter),{0},integer_schema());
+            expect_scan_error(error_code::internal_error,[&]{(void)projection.next();});
+            if(failure == 1)
+                expect_scan_error(error_code::io_error,[&]{projection.open();});
+            else
+            {
+                projection.open();
+                expect_scan_error(error_code::internal_error,[&]{projection.open();});
+                if(failure == 2)
+                    expect_scan_error(error_code::io_error,[&]{(void)projection.next();});
+                else
+                    CHECK(projection.next().has_value());
+            }
+            if(failure != 0)
+            {
+                CHECK(!log->active && log->closes == 1);
+                expect_scan_error(error_code::internal_error,[&]{(void)projection.next();});
+            }
+            // Successful path closes through the derived destructor.
+        }
+        CHECK(log->opens == 1 && log->closes == 1 && !log->active);
+    }
+    std::shared_ptr<executor_log> log = std::make_shared<executor_log>();
+    {
+        filter_executor filter(values_input({},integer_schema(),log),{});
+        filter.close();
+        filter.close();
+        expect_scan_error(error_code::internal_error,[&]{filter.open();});
+    }
+    CHECK(log->opens == 0 && log->closes == 1);
+    expect_scan_error(error_code::internal_error,[]{
+        projection_executor projection(values_input({{}}),{0},integer_schema());
+        projection.open();
+        (void)projection.next();
+    });
+}
+
+bound_subquery test_subquery()
+{
+    std::unique_ptr<bound_select> query = std::make_unique<bound_select>();
+    query->columns = integer_schema();
+    return {std::move(query)};
+}
+
+void filter_subqueries_and_mapping()
+{
+    for(bool in : {false,true})
+    {
+        std::vector<std::shared_ptr<executor_log>> logs;
+        filter_context context;
+        context.make_subquery = [&](const bound_select&,const row& input)
+        {
+            std::shared_ptr<executor_log> log = std::make_shared<executor_log>();
+            logs.push_back(log);
+            return values_input({input},integer_schema(),log);
+        };
+        bound_filter predicates;
+        if(in)
+            predicates.emplace_back(bound_in{filter_column(),test_subquery()});
+        else
+            predicates.emplace_back(bound_comparison{filter_column(),comparison_operator::equal,test_subquery()});
+        filter_executor filter(values_input({{std::int32_t{1}},{std::int32_t{2}},{std::monostate{}}}),std::move(predicates),context);
+        CHECK((collect_rows(filter) == std::vector<row>{{std::int32_t{1}},{std::int32_t{2}}}));
+        CHECK(logs.size() == 3);
+        for(const std::shared_ptr<executor_log>& log : logs)
+            CHECK(log->opens == 1 && log->closes == 1 && !log->active);
+    }
+    for(int kind = 0;kind < 3;++kind)
+    {
+        filter_context context;
+        std::shared_ptr<executor_log> log = std::make_shared<executor_log>();
+        context.make_subquery = [kind,log](const bound_select&,const row&)
+        {
+            if(kind == 0)
+                return values_input({},integer_schema(),log);
+            if(kind == 1)
+                return values_input({{std::int32_t{1}},{std::int32_t{2}}},integer_schema(),log);
+            log->fail_row = 0;
+            return values_input({{std::int32_t{1}}},integer_schema(),log);
+        };
+        bound_filter predicates;
+        predicates.emplace_back(bound_comparison{filter_column(),comparison_operator::equal,test_subquery()});
+        std::shared_ptr<executor_log> outer = std::make_shared<executor_log>();
+        filter_executor filter(values_input({{std::monostate{}}},integer_schema(),outer),std::move(predicates),context);
+        filter.open();
+        if(kind == 0)
+        {
+            CHECK(!filter.next());
+            filter.close();
+        }
+        else
+            expect_scan_error(kind == 1 ? error_code::invalid_argument : error_code::io_error,[&]{(void)filter.next();});
+        CHECK(log->closes == 1 && !log->active && !outer->active);
+    }
+    expect_scan_error(error_code::invalid_argument,[]{
+        bound_filter predicates;
+        predicates.emplace_back(bound_in{filter_column(),test_subquery()});
+        filter_executor filter(values_input({}),std::move(predicates));
+    });
+    {
+        filter_context context;
+        context.resolve_column = [](const bound_column& column,const row& input) -> value
+        {
+            if(column.scope_depth == 1)
+                return std::int32_t{2};
+            return input.at(column.ordinal + 1); // Source 1 is mapped after source 0.
+        };
+        bound_column left = filter_column();
+        left.source_index = 1;
+        bound_column right = filter_column();
+        right.scope_depth = 1;
+        bound_filter predicates;
+        predicates.emplace_back(bound_comparison{left,comparison_operator::equal,right});
+        filter_executor filter(values_input({{std::int32_t{99},std::int32_t{2}},
+            {std::int32_t{99},std::int32_t{3}}},{{"a",data_type::INT,true},{"b",data_type::INT,true}}),std::move(predicates),context);
+        CHECK((collect_rows(filter) == std::vector<row>{{std::int32_t{99},std::int32_t{2}}}));
+    }
+}
+
+void filter_subquery_boundaries()
+{
+    // Membership closes the subquery immediately after a match; duplicates do
+    // not duplicate outer rows, and an empty set never matches a NULL left side.
+    for(bool empty : {false,true})
+    {
+        std::shared_ptr<executor_log> log = std::make_shared<executor_log>();
+        filter_context context;
+        context.make_subquery = [empty,log](const bound_select&,const row&)
+        {
+            return values_input(empty ? std::vector<row>{} :
+                std::vector<row>{{std::int32_t{1}},{std::int32_t{1}},{std::monostate{}}},integer_schema(),log);
+        };
+        bound_filter predicates;
+        predicates.emplace_back(bound_in{filter_column(),test_subquery()});
+        filter_executor filter(values_input({{empty ? value{std::monostate{}} : value{std::int32_t{1}}}}),std::move(predicates),context);
+        CHECK(collect_rows(filter).size() == (empty ? 0 : 1));
+        CHECK(log->closes == 1 && log->reads == 1);
+    }
+    for(int kind = 0;kind < 3;++kind)
+    {
+        std::shared_ptr<executor_log> log = std::make_shared<executor_log>();
+        filter_context context;
+        context.make_subquery = [kind,log](const bound_select&,const row&) -> std::unique_ptr<executor>
+        {
+            if(kind == 0)
+                return nullptr;
+            if(kind == 1)
+                return values_input({},{{"wrong",data_type::VARCHAR,true}},log);
+            return values_input({{}},integer_schema(),log);
+        };
+        bound_filter predicates;
+        predicates.emplace_back(bound_comparison{filter_column(),comparison_operator::equal,test_subquery()});
+        std::shared_ptr<executor_log> outer = std::make_shared<executor_log>();
+        filter_executor filter(values_input({{std::int32_t{1}}},integer_schema(),outer),std::move(predicates),context);
+        filter.open();
+        expect_scan_error(error_code::internal_error,[&]{(void)filter.next();});
+        CHECK(!outer->active && outer->closes == 1);
+        if(kind != 0)
+            CHECK(!log->active && log->closes == 1);
+    }
+}
+
+void mutation_rows_and_counts()
+{
+    scan_fixture fixture;
+    table_lease table = fixture.catalog->open_table(fixture.table);
+    mutation_service mutations;
+    statement_context context;
+    context.input_path = "rows.csv";
+    context.input_line = 7;
+    row first{std::int32_t{1},std::monostate{},0.0};
+    row second{std::int32_t{2},std::string("second"),1.25};
+    mutation_result inserted = mutations.insert(table,first,context);
+    CHECK(inserted.changed && context.completed_rows == 1);
+    CHECK(context.phase == statement_phase::between_rows);
+    mutation_result other = mutations.insert(table,second,context);
+    CHECK(other.changed && context.completed_rows == 2);
+    CHECK(table.records().record_count() == 2);
+    CHECK(table.codec().decode(table.records().get(inserted.id)) == first);
+    CHECK(table.codec().decode(table.records().get(other.id)) == second);
+
+    record_bytes original = table.records().get(inserted.id);
+    first[2] = -0.0; // Value equality, including NULL; signed zero must not be rewritten.
+    mutation_result unchanged = mutations.update(table,inserted.id,first,context);
+    CHECK(!unchanged.changed && unchanged.id == inserted.id);
+    CHECK(context.completed_rows == 2 && context.phase == statement_phase::between_rows);
+    CHECK(table.records().get(inserted.id) == original);
+
+    first[1] = std::string("changed");
+    mutation_result updated = mutations.update(table,inserted.id,first,context);
+    CHECK(updated.changed && updated.id == inserted.id && context.completed_rows == 3);
+    CHECK(context.phase == statement_phase::between_rows);
+    CHECK(table.codec().decode(table.records().get(inserted.id)) == first);
+    mutation_result erased = mutations.erase(table,inserted.id,context);
+    CHECK(erased.changed && erased.id == inserted.id && context.completed_rows == 4);
+    CHECK(context.phase == statement_phase::between_rows);
+    CHECK(table.records().record_count() == 1);
+    expect_scan_error(error_code::record_not_found,[&]{(void)table.records().get(inserted.id);});
+    CHECK(table.codec().decode(table.records().get(other.id)) == second);
+    CHECK(context.input_path == "rows.csv" && context.input_line == 7);
+}
+
+void mutation_preparation_failures()
+{
+    scan_fixture fixture;
+    table_lease table = fixture.catalog->open_table(fixture.table);
+    mutation_service mutations;
+    statement_context context;
+    row values{std::int32_t{1},std::string("ok"),2.5};
+    mutation_result inserted = mutations.insert(table,values,context);
+    (void)mutations.insert(table,values,context);
+    record_bytes original = table.records().get(inserted.id);
+    row invalid = values;
+    invalid[1] = std::string(129,'x');
+    expect_scan_error(error_code::value_out_of_range,[&]{(void)mutations.insert(table,invalid,context);});
+    CHECK(context.phase == statement_phase::preparing && context.completed_rows == 2);
+    CHECK(table.records().record_count() == 2);
+    context.phase = statement_phase::between_rows;
+    expect_scan_error(error_code::value_out_of_range,[&]{(void)mutations.update(table,inserted.id,invalid,context);});
+    CHECK(context.phase == statement_phase::preparing && context.completed_rows == 2);
+    CHECK(table.records().get(inserted.id) == original);
+
+    (void)mutations.erase(table,inserted.id,context);
+    expect_scan_error(error_code::record_not_found,[&]{(void)mutations.erase(table,inserted.id,context);});
+    CHECK(context.phase == statement_phase::preparing && context.completed_rows == 3);
+    expect_scan_error(error_code::record_not_found,[&]{(void)mutations.update(table,inserted.id,values,context);});
+    CHECK(context.phase == statement_phase::preparing && context.completed_rows == 3);
+    CHECK(table.records().record_count() == 1);
+
+    record_bytes corrupt = original;
+    corrupt[0] |= std::byte{0x80};
+    rid damaged = table.records().insert(corrupt);
+    expect_scan_error(error_code::invalid_format,[&]{(void)mutations.erase(table,damaged,context);});
+    CHECK(context.phase == statement_phase::preparing && context.completed_rows == 3);
+    expect_scan_error(error_code::invalid_format,[&]{(void)mutations.update(table,damaged,values,context);});
+    CHECK(context.phase == statement_phase::preparing && context.completed_rows == 3);
+    CHECK(table.records().get(damaged) == corrupt && table.records().record_count() == 2);
+}
+
+void mutation_count_overflow()
+{
+    scan_fixture fixture;
+    table_lease table = fixture.catalog->open_table(fixture.table);
+    mutation_service mutations;
+    statement_context context;
+    row values{std::int32_t{1},std::monostate{},0.0};
+    mutation_result inserted = mutations.insert(table,values,context);
+    record_bytes original = table.records().get(inserted.id);
+    context.completed_rows = std::numeric_limits<std::uint64_t>::max();
+    expect_scan_error(error_code::resource_limit,[&]{(void)mutations.insert(table,values,context);});
+    CHECK(context.phase == statement_phase::preparing);
+    row replacement = values;
+    replacement[0] = std::int32_t{2};
+    expect_scan_error(error_code::resource_limit,[&]{(void)mutations.update(table,inserted.id,replacement,context);});
+    CHECK(context.phase == statement_phase::preparing);
+    expect_scan_error(error_code::resource_limit,[&]{(void)mutations.erase(table,inserted.id,context);});
+    CHECK(context.phase == statement_phase::preparing);
+    CHECK(context.completed_rows == std::numeric_limits<std::uint64_t>::max());
+    CHECK(table.records().record_count() == 1 && table.records().get(inserted.id) == original);
+    mutation_result unchanged = mutations.update(table,inserted.id,values,context);
+    CHECK(!unchanged.changed && context.phase == statement_phase::between_rows);
+    CHECK(context.completed_rows == std::numeric_limits<std::uint64_t>::max());
+    CHECK(table.records().get(inserted.id) == original);
+}
+
+void mutation_storage_failure()
+{
+    scan_fixture fixture;
+    table_lease table = fixture.catalog->open_table(fixture.table);
+    mutation_service mutations;
+    statement_context context;
+    row values{std::int32_t{1},std::string("ok"),2.5};
+    mutation_result inserted = mutations.insert(table,values,context);
+    std::string path = (fixture.path / "mutation_pinned.db").string();
+    fixture.files.create_file(path);
+    file_id file = fixture.files.open_file(path);
+    std::vector<page_guard> guards;
+    for(std::size_t i = 0;i < fixture.buffers.frame_count();++i)
+        guards.push_back(fixture.buffers.new_page(file));
+    expect_scan_error(error_code::buffer_exhausted,[&]{(void)mutations.insert(table,values,context);});
+    // The service preserves the stage reached; it cannot infer rollback from an exception.
+    CHECK(context.phase == statement_phase::applying_row && context.completed_rows == 1);
+    guards.clear();
+    fixture.buffers.close_file(file);
+    CHECK(table.records().record_count() == 1);
+    CHECK(table.codec().decode(table.records().get(inserted.id)) == values);
+    fixture.buffers.check_invariants();
+}
+
+void scan_filter_projection_pipeline()
+{
+    scan_fixture fixture;
+    {
+        table_lease table = fixture.catalog->open_table(fixture.table);
+        for(std::int32_t i = 0;i < 100;++i)
+            (void)table.records().insert(table.codec().encode({i,std::string("item"),double(i)}));
+    }
+    node_ptr<statement> ast = parser{}.parse_one("SELECT name,id FROM items WHERE id >= 98;");
+    bound_statement statement = binder{}.bind(*ast,*fixture.catalog);
+    bound_select query = std::move(std::get<bound_select>(statement));
+    std::unique_ptr<executor> scan = std::make_unique<seq_scan_executor>(*fixture.catalog,query.tables[0]);
+    std::unique_ptr<executor> filter = std::make_unique<filter_executor>(std::move(scan),std::move(query.where));
+    projection_executor projection(std::move(filter),{1,0},std::move(query.columns));
+    CHECK((collect_rows(projection) == std::vector<row>{{std::string("item"),std::int32_t{98}},
+        {std::string("item"),std::int32_t{99}}}));
+    fixture.catalog->close();
+}
+
 }
 
 int main()
@@ -722,6 +1065,14 @@ int main()
         filter_predicates();
         filter_like();
         projection_rows();
+        wrapper_validation_and_lifecycle();
+        filter_subqueries_and_mapping();
+        filter_subquery_boundaries();
+        mutation_rows_and_counts();
+        mutation_preparation_failures();
+        mutation_count_overflow();
+        mutation_storage_failure();
+        scan_filter_projection_pipeline();
         std::cout << "execution binding, pipeline and mutation tests passed\n";
         return 0;
     }
