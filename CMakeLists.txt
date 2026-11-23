@@ -68,11 +68,21 @@ add_executable(mydb src/main.cpp)
 target_link_libraries(mydb PRIVATE db_execution)
 idbs_configure_target(mydb)
 
-# Add the index library when it has sources. Execution implements literal binding;
+# Add the index library when it has sources. The engine is callable as a library;
 # linking it does not yet connect the CLI to engine::execute_sql.
 # db_parser exposes the generated grammar through its public headers.
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(unit_engine tests/unit/test_engine.cpp)
+    target_link_libraries(unit_engine PRIVATE db_execution)
+    idbs_configure_target(unit_engine)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_compile_definitions(unit_engine PRIVATE IDBS_ENGINE_FAILURE_TESTS)
+        target_link_options(unit_engine PRIVATE -Wl,--wrap=pwrite -Wl,--wrap=unlink -Wl,--wrap=close)
+    endif()
+    add_test(NAME unit_engine COMMAND unit_engine)
+    set_tests_properties(unit_engine PROPERTIES TIMEOUT 30)
+
     add_executable(unit_execution tests/unit/test_execution.cpp)
     target_link_libraries(unit_execution PRIVATE db_execution)
     idbs_configure_target(unit_execution)
