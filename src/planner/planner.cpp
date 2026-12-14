@@ -634,7 +634,127 @@ struct plan_validator
         query = invalid_graph_id;
     }
 
-    void validate()
+    void account(const index_access& access)
+    {
+        account(access.index);
+        account(access.conditions);
+    }
+
+    void check_index(const index_access& access, const scan_node& scan, node_id outer = {}) const
+    {
+        const auto& table = scan.table.schema;
+        const auto& index = access.index;
+        const auto found = std::find_if(table.indexes.begin(), table.indexes.end(),
+            [&](const index_schema& item) { return item.id == index.id; });
+        require(index.id != invalid_index_id && index.id != 0 && found != table.indexes.end() &&
+                index.state == index_state::ready && found->state == index.state &&
+                found->name == index.name && found->columns == index.columns &&
+                found->origin == index.origin && found->file_path == index.file_path &&
+                index.null_policy == index_null_policy::skip_nulls &&
+                found->null_policy == index.null_policy, "index is not ready or differs from table");
+        require(!index.columns.empty() && !access.conditions.empty(), "empty index access");
+        for (const auto& condition : access.conditions)
+        {
+            require(condition.key_position < index.columns.size() && valid_comparison(condition.operation),
+                    "invalid index key position or comparison");
+            const auto& operand = input(condition.operand);
+            if (operand.is_subquery())
+                continue; // The logical pass already checked the call and its arguments.
+            require(scalar(condition.operand).type == data_type::INT, "index operand must be INT");
+            if (const auto* column = operand.get_if<column_node>())
+                require(column->input.value == outer.value, "index operand row is unavailable");
+        }
+        bool equality_prefix = true;
+        for (std::size_t i = 0; i < index.columns.size(); ++i)
+        {
+            const auto id = index.columns[i];
+            const auto column = std::find_if(table.columns.begin(), table.columns.end(),
+                [&](const column_schema& item) { return item.id == id; });
+            require(id != invalid_column_id && id != 0 && column != table.columns.end() &&
+                    column->type == data_type::INT, "invalid INT index key");
+            bool constrained = false;
+            bool equality = false;
+            for (const auto& condition : access.conditions)
+                if (condition.key_position == i)
+                {
+                    constrained = true;
+                    equality |= condition.operation == comparison_operator::equal;
+                }
+            require(!constrained || equality_prefix, "index condition skips equality prefix");
+            require(constrained || !nullable(table, *column), "index could skip NULL keys");
+            equality_prefix = equality_prefix && equality;
+        }
+    }
+
+    void check_choices(const query_implementation& choices)
+    {
+        const auto& nodes = graph().nodes;
+        std::vector<unsigned char> seen(nodes.size(), 0);
+        const auto choice = [&](node_id id, node_kind kind) -> const graph_node& {
+            node = id.value;
+            const auto& target = input(id);
+            require(target.kind() == kind, "implementation choice for wrong node kind");
+            require(!seen[node], "duplicate implementation choice");
+            seen[node] = 1;
+            return target;
+        };
+
+        for (const auto& scan : choices.scans)
+        {
+            const auto& target = choice(scan.node, node_kind::scan).get<scan_node>();
+            require(!scan.access.valueless_by_exception(), "missing scan access");
+            if (const auto* access = std::get_if<index_access>(&scan.access))
+                check_index(*access, target);
+        }
+        for (const auto& join : choices.joins)
+        {
+            const auto& target = choice(join.node, node_kind::join).get<join_node>();
+            switch (join.algorithm)
+            {
+                case join_algorithm::nested_loop:
+                case join_algorithm::block_nested_loop:
+                    require(!join.inner_access, "unexpected inner index access");
+                    break;
+                case join_algorithm::index_nested_loop:
+                {
+                    require(join.inner_access.has_value(), "missing inner index access");
+                    auto right = target.right;
+                    if (const auto* filter = input(right).get_if<filter_node>())
+                        right = filter->input;
+                    const auto* scan = input(right).get_if<scan_node>();
+                    require(scan != nullptr, "index join needs a scan or filtered scan on the right");
+                    check_index(*join.inner_access, *scan, target.left);
+                    break;
+                }
+                default:
+                    fail("invalid join algorithm");
+            }
+        }
+        for (node = 0; node < nodes.size(); ++node)
+            if (nodes[node]->is<scan_node>() || nodes[node]->is<join_node>())
+                require(seen[node], "missing implementation choice");
+        node = invalid_graph_id;
+    }
+
+    void account_choices(const std::vector<query_implementation>& choices)
+    {
+        charge(sizeof(choices));
+        account(choices);
+        for (query = 0; query < choices.size(); ++query)
+        {
+            account(choices[query].scans);
+            account(choices[query].joins);
+            for (const auto& scan : choices[query].scans)
+                if (const auto* access = std::get_if<index_access>(&scan.access))
+                    account(*access);
+            for (const auto& join : choices[query].joins)
+                if (join.inner_access)
+                    account(*join.inner_access);
+        }
+        query = invalid_graph_id;
+    }
+
+    void validate(const std::vector<query_implementation>* choices = nullptr)
     {
         if (!legal_option(options))
             fail("invalid planner options", error_code::invalid_argument);
@@ -666,6 +786,8 @@ struct plan_validator
 
         // All owned snapshots coexist with the traversal scratch space.
         query = invalid_graph_id;
+        if (choices)
+            account_choices(*choices);
 
         // Traversals run one at a time. The order vector survives the degree
         // array, which is released before allocating the current-row bindings.
@@ -680,8 +802,16 @@ struct plan_validator
         query = invalid_graph_id;
         charge(plan.queries.size(), 2 * sizeof(std::size_t));
         check_calls();
+
+        if (!choices)
+            return;
+        require(choices->size() == plan.queries.size(), "wrong implementation count");
+        // The per-node seen flags fit in the already checked graph workspace.
+        for (query = 0; query < choices->size(); ++query)
+            check_choices((*choices)[query]);
     }
 };
+
 } // namespace
 
 namespace db
@@ -1060,6 +1190,11 @@ node_id query_graph::add(std::unique_ptr<graph_node> node)
 void validate_plan(const query_plan& plan, planner_options options)
 {
     plan_validator{plan, options, options.memory_limit_bytes}.validate();
+}
+
+void validate_plan(const physical_plan& plan, planner_options options)
+{
+    plan_validator{plan.graph, options, options.memory_limit_bytes}.validate(&plan.queries);
 }
 
 /*
