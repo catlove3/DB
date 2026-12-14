@@ -812,6 +812,611 @@ struct plan_validator
     }
 };
 
+
+
+
+/*
+HELPER FOR PLANNER
+
+*/
+struct column_slot
+{
+    std::size_t source_index    = 0;
+    table_id    table           = invalid_table_id;
+    std::size_t ordinal         = 0;
+    std::size_t slot            = 0;
+};
+
+struct scope_frame
+{
+    query_id                query;
+    std::vector<node_id>    scans;
+};
+
+struct query_frame
+{
+    query_id                        id;
+    node_id                         cur_rel;
+    std::vector<column_slot>        layout;
+    std::vector<bound_column>       captures;
+};
+
+
+struct plan_builder
+{
+    const planner_options& options;
+    query_plan plan;
+    std::size_t total_nodes = 0;
+    std::size_t remaining = 0;
+    std::vector<scope_frame> scopes;
+
+    explicit plan_builder(const planner_options& opts) : options(opts),
+                                                        remaining(opts.memory_limit_bytes)
+    {
+
+    }
+    
+
+    
+    [[noreturn]] void fail(const char* reason, error_code code = error_code::internal_error)const
+    {
+        throw db_error(code,std::string("Planner::build: ") + reason);
+    }
+
+
+    void require(bool condition,const char* reason)const
+    {
+        if(!condition)
+            fail(reason);
+    }
+
+
+    void charge(std::size_t need, std::size_t width = 1)
+    {
+        if(width > 0 && need > remaining / width)
+            fail("memory budget exceeded", error_code::resource_limit);
+        
+        remaining -= need * width;
+    }
+
+    std::unique_ptr<node_output> make_scalar_output(data_type type, bool nullable)
+    {
+        require(valid_type(type),"invalid scalar type");
+        charge(sizeof(scalar_output));
+
+        decltype(auto) ret = std::make_unique<scalar_output>();
+        ret->nullable = nullable;
+        ret->type = type;
+        
+        return ret;
+    }
+
+    std::unique_ptr<node_output> make_truth_output()
+    {
+        charge(sizeof(truth_output));
+        return std::make_unique<truth_output>();
+    }
+
+    std::unique_ptr<node_output> make_rows_output(const result_schema & columns)
+    {
+        charge(sizeof(rows_output));
+        charge(columns.size(), sizeof(result_column));
+
+        result_schema tmp;
+        tmp.reserve(columns.size());
+
+        for(decltype(auto) col : columns)
+        {
+            require(valid_type(col.type),"invalid column numeric type");
+            charge(col.label.size());
+            tmp.push_back({col.label,col.type,col.nullable});
+        }
+        
+        decltype(auto) it = std::make_unique<rows_output>();
+        it->columns = std::move(tmp);
+
+        return it;
+    }
+
+
+    template<class Node>
+    std::pair<node_id,Node &> add_node(query_id qid,std::unique_ptr<node_output> output)
+    {
+        if(total_nodes >= options.max_nodes)
+            fail("node pool exhausted",error_code::resource_limit);
+        
+        require(qid.value < plan.queries.size() && output != nullptr,"invalid node added in");
+        charge(sizeof(Node) + sizeof(std::unique_ptr<graph_node>));
+
+        decltype(auto) ptr = std::make_unique<Node>();
+        ptr->output = std::move(output);
+
+        Node & ref = *ptr;
+
+        const node_id id = plan.queries[qid.value].add(std::move(ptr));
+        ++total_nodes;
+
+        return {id, ref};
+    }
+
+
+    const result_schema & current_schema(const query_frame & frame)const
+    {
+        require(frame.id.value < plan.queries.size(),"invalid query id");
+        decltype(auto) rel = plan.queries[frame.id.value].at(frame.cur_rel);
+
+        require(rel.output != nullptr && rel.output->is<rows_output>(),"rows output expected");
+
+        return rel.output->get<rows_output>().columns;
+    }
+
+    node_id resolve_local_column(query_frame& frame, const bound_column& column)
+    {
+        decltype(auto) it = std::find_if(frame.layout.begin(),frame.layout.end(),[&](const column_slot & item){
+            return  item.source_index == column.source_index &&
+                    item.ordinal      == column.ordinal      &&
+                    item.table        == column.table;
+        });
+
+        if(it == frame.layout.end())
+            fail("unmapped local column");
+        
+        const result_schema & schema = current_schema(frame);
+        require(it->slot < schema.size(),"column slot OOR");
+
+        const result_column & target = schema[it->slot];
+        require(same_type(target,column),"local column type mismatch");
+
+        auto[id,node] = this->add_node<column_node>(frame.id, make_scalar_output(target.type,target.nullable));
+        node.input = frame.cur_rel;
+        node.ordinal = it->slot;
+        
+        return id;
+    }
+
+
+    node_id resolve_column(query_frame& frame, const bound_column& column)
+    {
+        if(column.scope_depth == 0)
+            return resolve_local_column(frame,column);
+        
+        require(column.scope_depth < scopes.size(),"outer scope range OOR");
+        const scope_frame & ancestor = scopes[scopes.size() - 1 - column.scope_depth];
+
+        require(column.source_index < ancestor.scans.size(),"outer src idx OOR");
+        const scan_node & scan = plan.queries[ancestor.query.value].at(ancestor.scans[column.source_index]).get<scan_node>();
+
+        require(scan.table.schema.id == column.table,"outer table id mismatch");
+        const result_schema & out = scan.output->get<rows_output>().columns;
+
+        require(column.ordinal < out.size(),"outer column ordinal OOR");
+        const result_column & target = out[column.ordinal];
+
+        require(same_type(target, column),"outer column type mismatch");
+        decltype(auto) it = std::find_if(frame.captures.begin(),frame.captures.end(),[&](const bound_column & col){
+            return col == column;
+        });
+
+        std::size_t param_slot = it == frame.captures.end() ? frame.captures.size() 
+                                                            : static_cast<std::size_t>(it - frame.captures.begin());
+
+        if(param_slot == frame.captures.size())
+        {
+            charge(sizeof(bound_column) + sizeof(query_parameter) +
+                   scan.table.schema.name.size() + 1 + target.label.size());
+            std::string label = scan.table.schema.name + "." + target.label;
+
+            query_graph & graph = plan.queries[frame.id.value];
+            require(param_slot == graph.parameters.size(), "capture parameter mismatch");
+
+            frame.captures.push_back(column);
+            query_parameter param;
+
+            param.output.type = target.type;
+            param.output.nullable = target.nullable;
+            param.label = std::move(label);
+
+            graph.parameters.push_back(std::move(param));
+        }
+
+        auto [id,node] = add_node<parameter_node>(frame.id,make_scalar_output(target.type,target.nullable));
+        node.ordinal = param_slot;
+
+        return id;
+    }
+
+
+    void build_from(query_frame& frame, std::vector<bound_table>& tables)
+    {
+        require(!tables.empty(), "SELECT requires at least one table");
+        if(tables.size() > options.max_depth)
+            fail("sql recursive depth exceeded",error_code::resource_limit);
+        
+        
+        charge(tables.size(),sizeof(node_id));
+        std::vector<node_id> scan_ids;
+        scan_ids.reserve(tables.size());
+        for(std::size_t s = 0; s < tables.size(); ++s)
+        {
+            bound_table & table = tables[s];
+            require(table.database  != invalid_database_id   && 
+                    table.database  != 0                     &&
+                    table.schema.id != invalid_table_id      &&
+                    table.schema.id != 0                     &&
+                    !table.schema.columns.empty(),
+                    "invalid scan table"
+            );
+
+            result_schema scan_cols;
+            scan_cols.reserve(table.schema.columns.size());
+            for(std::size_t i = 0; i < table.schema.columns.size(); ++i)
+            {
+                const column_schema & col_schema = table.schema.columns[i];
+                require(col_schema.ordinal == i && valid_type(col_schema.type), "invalid table column");
+
+                bool is_null = nullable(table.schema,col_schema);
+                scan_cols.push_back(result_column{col_schema.name,col_schema.type,is_null});
+
+                charge(sizeof(column_slot));
+                std::size_t slot = frame.layout.size();
+                frame.layout.push_back({s,table.schema.id,i,slot});
+            }
+
+            
+            auto [scan_id, scan] = add_node<scan_node>(frame.id, make_rows_output(scan_cols));
+            scan.source_index = s;
+            scan.table = std::move(table);
+
+            scan_ids.push_back(scan_id);
+            if(0 == s)
+                frame.cur_rel = scan_id;
+            else
+            {
+                result_schema joined_cols = current_schema(frame);
+                joined_cols.insert(joined_cols.end(), scan_cols.begin(), scan_cols.end());
+
+                const node_id left_id = frame.cur_rel;
+                auto [join_id, join] = add_node<join_node>(frame.id, make_rows_output(joined_cols));
+
+                join.left = left_id;
+                join.right = scan_id;
+
+                frame.cur_rel = join_id;
+            }
+        }
+
+        charge(sizeof(scope_frame));
+        scopes.push_back({frame.id, std::move(scan_ids)});
+    }
+
+     query_id build_query(bound_select query, std::vector<bound_column>* out_captures = nullptr);
+
+
+    std::pair<subquery_call, result_column> build_subquery(query_frame & caller, bound_subquery & sub)
+    {
+        require(sub.query != nullptr,"null subquery");
+
+        std::vector<bound_column> child_captures;
+        const query_id callee_id = build_query(std::move(*sub.query), &child_captures);
+
+        const db::query_graph & callee = plan.queries[callee_id.value];
+        const result_schema & cols = callee.at(callee.result).output->get<rows_output>().columns;
+        require(cols.size() == 1, "subquery must return only one column");
+
+        result_column  col = cols.front();
+        subquery_call call;
+        call.query = callee_id;
+        if(!child_captures.empty())
+        {
+            charge(child_captures.size(),sizeof(node_id));
+            call.arguments.reserve(child_captures.size());
+            for(decltype(auto) it: child_captures)
+            {
+                require(it.scope_depth > 0, "invalid capture depth");
+                --it.scope_depth;
+                call.arguments.push_back(resolve_column(caller,it));
+            }
+        }
+
+        return {std::move(call), std::move(col)};
+    }
+
+
+    node_id build_predicate(query_frame & frame, bound_predicate & pred)
+    {
+        if(decltype(auto) comp = std::get_if<bound_comparison>(&pred))
+        {
+            require(valid_comparison(comp->operation), "invalid comparison");
+
+            const node_id left_id = resolve_column(frame, comp->left);
+            const data_type expected_data_type = comp->left.type;
+
+            node_id right_id;
+            if(decltype(auto) right = std::get_if<bound_column>(&comp->right))
+            {
+                require(expected_data_type == right->type, "comparison column type mismatch");
+                right_id = resolve_column(frame, *right);
+            }
+            else if(decltype(auto) right = std::get_if<value>(&comp->right))
+            {
+                require(matches(*right, expected_data_type, true), "comparison literal type mismatch");
+                const bool is_null = std::holds_alternative<std::monostate>(*right);
+
+                auto [id, node] = add_node<literal_node>(frame.id, make_scalar_output(expected_data_type, is_null));
+                node.item = std::move(*right);
+                right_id = id;
+            }
+            else if(decltype(auto) right = std::get_if<bound_subquery>(&comp->right))
+            {
+                auto [call, col] = build_subquery(frame, *right);
+                require(expected_data_type == col.type, "subquery type mismatch with expected");
+
+                auto [id, node] = add_node<scalar_subquery_node>(frame.id, make_scalar_output(col.type, true));
+                node.call = std::move(call);
+                right_id = id;
+            }
+            else
+            {
+                fail("invalid comparison operand");
+            }
+
+            auto [cmp_id, cmp_node] = add_node<comparison_node>(frame.id, make_truth_output());
+            cmp_node.left = left_id;
+            cmp_node.operation = comp->operation;
+            cmp_node.right = right_id;
+            return cmp_id;
+        }
+        else if(decltype(auto) check = std::get_if<bound_null_check>(&pred))
+        {
+            const node_id input_id = resolve_column(frame, check->column);
+            auto [id, node] = add_node<null_check_node>(frame.id, make_truth_output());
+            node.input = input_id;
+            node.negated = check->negated;
+            return id;
+        }
+        else if(decltype(auto) like = std::get_if<bound_like>(&pred))
+        {
+            require(like->column.type == data_type::VARCHAR, "LIKE requires VARCHAR");
+            const node_id input_id = resolve_column(frame, like->column);
+
+            auto [id, node] = add_node<like_node>(frame.id, make_truth_output());
+            node.input = input_id;
+            node.pattern = std::move(like->pattern);
+            return id;
+        }
+        else if(decltype(auto) in = std::get_if<bound_in>(&pred))
+        {
+            const node_id input_id = resolve_column(frame, in->column);
+
+            if(decltype(auto) right = std::get_if<std::vector<value>>(&in->right))
+            {
+                for(const value & elem : *right)
+                    require(matches(elem, in->column.type, true), "incompatible IN value");
+
+                auto [id, node] = add_node<in_values_node>(frame.id, make_truth_output());
+                node.input = input_id;
+                node.values = std::move(*right);
+                return id;
+            }
+            else if(decltype(auto) sub = std::get_if<bound_subquery>(&in->right))
+            {
+                auto [call, col] = build_subquery(frame, *sub);
+                require(col.type == in->column.type, "incompatible IN subquery type");
+
+                auto [id, node] = add_node<in_subquery_node>(frame.id, make_truth_output());
+                node.input = input_id;
+                node.call = std::move(call);
+                return id;
+            }
+        }
+
+        fail("invalid predicate");
+    }
+
+
+    void build_where(query_frame & frame, bound_filter & where)
+    {
+        if(where.empty())
+            return;
+
+        charge(where.size(), sizeof(node_id));
+        std::vector<node_id> terms;
+        terms.reserve(where.size());
+        for(bound_predicate & pred : where)
+            terms.push_back(build_predicate(frame, pred));
+
+        node_id cond_id;
+        if(terms.size() == 1)
+        {
+            cond_id = terms.front();
+        }
+        else
+        {
+            auto [and_id, node] = add_node<and_node>(frame.id, make_truth_output());
+            node.terms = std::move(terms);
+            cond_id = and_id;
+        }
+
+        const result_schema schema = current_schema(frame);
+        const node_id input_rel = frame.cur_rel;
+        auto [filter_id, filter] = add_node<filter_node>(frame.id, make_rows_output(schema));
+        filter.input = input_rel;
+        filter.condition = cond_id;
+        frame.cur_rel = filter_id;
+    }
+
+};
+
+query_id plan_builder::build_query(bound_select query, std::vector<bound_column>* out_captures)
+{
+    if(scopes.size() + 1 > options.max_depth)
+        fail("query call depth exceeded", error_code::resource_limit);
+    if(plan.queries.size() >= options.max_queries)
+        fail("query count exceeded", error_code::resource_limit);
+
+    require(!query.projection.empty() && query.projection.size() == query.columns.size(),
+            "invalid projection schema");
+
+    charge(sizeof(query_graph));
+    const query_id qid{plan.queries.size()};
+    plan.queries.emplace_back();
+
+    query_frame frame;
+    frame.id = qid;
+
+    build_from(frame, query.tables);
+    build_where(frame, query.where);
+
+    bool grouped = query.group_by.has_value();
+    for(const bound_selector & selector : query.projection)
+        if(std::holds_alternative<bound_aggregate>(selector))
+            grouped = true;
+
+    std::vector<std::size_t> aggregate_slots(query.projection.size(), invalid_graph_id);
+    if(grouped)
+    {
+        std::optional<node_id> group_key_id;
+        result_schema agg_schema;
+        std::vector<aggregate_term> agg_terms;
+        std::vector<column_slot> next_layout;
+
+        if(query.group_by.has_value())
+        {
+            group_key_id = resolve_column(frame, *query.group_by);
+            const graph_node & key_node = plan.queries[frame.id.value].at(*group_key_id);
+            const scalar_output & key_out = key_node.output->get<scalar_output>();
+
+            std::string key_label;
+            if(const auto * col_node = key_node.get_if<column_node>())
+                key_label = current_schema(frame)[col_node->ordinal].label;
+            else if(const auto * param_node = key_node.get_if<parameter_node>())
+                key_label = plan.queries[frame.id.value].parameters[param_node->ordinal].label;
+
+            agg_schema.push_back({std::move(key_label), key_out.type, key_out.nullable});
+            if(query.group_by->scope_depth == 0)
+            {
+                charge(sizeof(column_slot));
+                next_layout.push_back({query.group_by->source_index, query.group_by->table,
+                                       query.group_by->ordinal, 0});
+            }
+        }
+
+        for(std::size_t i = 0; i < query.projection.size(); ++i)
+        {
+            const auto * agg_sel = std::get_if<bound_aggregate>(&query.projection[i]);
+            if(!agg_sel)
+                continue;
+
+            const aggregate_function fn = agg_sel->function;
+            require(fn >= aggregate_function::count && fn <= aggregate_function::sum,
+                    "invalid aggregate function");
+            require(agg_sel->argument.has_value() || fn == aggregate_function::count,
+                    "missing aggregate argument");
+
+            aggregate_term term;
+            term.function = fn;
+            data_type arg_type = data_type::INT;
+            if(agg_sel->argument.has_value())
+            {
+                term.argument = resolve_column(frame, *agg_sel->argument);
+                arg_type = plan.queries[frame.id.value].at(*term.argument).output->get<scalar_output>().type;
+            }
+            if(fn == aggregate_function::average || fn == aggregate_function::sum)
+                require(arg_type != data_type::VARCHAR, "aggregate requires a numeric argument");
+
+            const data_type res_type = fn == aggregate_function::count ? data_type::INT :
+                                       fn == aggregate_function::average ? data_type::FLOAT : arg_type;
+            const bool res_nullable = fn != aggregate_function::count;
+
+            aggregate_slots[i] = agg_schema.size();
+            agg_schema.push_back({query.columns[i].label, res_type, res_nullable});
+            charge(sizeof(aggregate_term));
+            agg_terms.push_back(term);
+        }
+
+        const node_id input_rel = frame.cur_rel;
+        auto [agg_id, agg] = add_node<aggregate_node>(frame.id, make_rows_output(agg_schema));
+        agg.input = input_rel;
+        agg.group_key = group_key_id;
+        agg.aggregates = std::move(agg_terms);
+
+        frame.cur_rel = agg_id;
+        frame.layout = std::move(next_layout);
+    }
+
+    if(query.order_by.has_value())
+    {
+        require(query.order_by->direction == sort_direction::ascending ||
+                query.order_by->direction == sort_direction::descending,
+                "invalid sort direction");
+
+        const node_id key_id = resolve_column(frame, query.order_by->column);
+        const result_schema schema = current_schema(frame);
+        const node_id input_rel = frame.cur_rel;
+        auto [sort_id, sort] = add_node<sort_node>(frame.id, make_rows_output(schema));
+        sort.input = input_rel;
+        sort.key = key_id;
+        sort.direction = query.order_by->direction;
+        frame.cur_rel = sort_id;
+    }
+
+    charge(query.projection.size(), sizeof(node_id));
+    std::vector<node_id> proj_cols;
+    proj_cols.reserve(query.projection.size());
+    for(std::size_t i = 0; i < query.projection.size(); ++i)
+    {
+        node_id col_id;
+        if(const auto * col = std::get_if<bound_column>(&query.projection[i]))
+        {
+            col_id = resolve_column(frame, *col);
+        }
+        else
+        {
+            require(aggregate_slots[i] != invalid_graph_id, "missing aggregate slot");
+            const result_schema & cur = current_schema(frame);
+            require(aggregate_slots[i] < cur.size(), "aggregate slot out of range");
+            const result_column & slot_col = cur[aggregate_slots[i]];
+
+            auto [cid, cnode] = add_node<column_node>(frame.id, make_scalar_output(slot_col.type, slot_col.nullable));
+            cnode.input = frame.cur_rel;
+            cnode.ordinal = aggregate_slots[i];
+            col_id = cid;
+        }
+
+        const scalar_output & expr_out = plan.queries[frame.id.value].at(col_id).output->get<scalar_output>();
+        require(same_type(query.columns[i], expr_out), "projection column type mismatch");
+        proj_cols.push_back(col_id);
+    }
+
+    {
+        const node_id input_rel = frame.cur_rel;
+        auto [proj_id, proj] = add_node<project_node>(frame.id, make_rows_output(query.columns));
+        proj.input = input_rel;
+        proj.columns = std::move(proj_cols);
+        frame.cur_rel = proj_id;
+    }
+
+    if(query.limit.has_value())
+    {
+        const result_schema schema = current_schema(frame);
+        const node_id input_rel = frame.cur_rel;
+        auto [lim_id, lim] = add_node<limit_node>(frame.id, make_rows_output(schema));
+        lim.input = input_rel;
+        lim.bounds = *query.limit;
+        frame.cur_rel = lim_id;
+    }
+
+    plan.queries[frame.id.value].result = frame.cur_rel;
+    scopes.pop_back();
+
+    if(out_captures != nullptr)
+        *out_captures = std::move(frame.captures);
+    else
+        require(frame.captures.empty(), "root query requires outer parameters");
+
+    return frame.id;
+}
+
 } // namespace
 
 namespace db
@@ -1234,6 +1839,18 @@ void validate_plan(const physical_plan& plan, planner_options options)
         On failure destroy the unpublished local plan; moved input is not restored.
         Runtime values and scalar-subquery cardinality errors belong to execution.
 */
+
+query_plan planner::build(bound_select query, planner_options options) const
+{
+    if (!legal_option(options))
+        throw db_error(error_code::invalid_argument, "invalid planner options");
+
+    plan_builder builder(options);
+    builder.charge(sizeof(query_plan));
+    builder.plan.root = builder.build_query(std::move(query));
+    validate_plan(builder.plan, options);
+    return std::move(builder.plan);
+}
 
 
 /*
