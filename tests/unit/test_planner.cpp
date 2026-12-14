@@ -788,6 +788,200 @@ void build_errors_and_budgets()
     }
 }
 
+void analyze_dependencies_and_errors()
+{
+    planner p;
+    graph_analyzer analyzer;
+
+    // 1. Multi-table join: column_node on Join stops at Join ID (not underlying Scans),
+    //    and Filter consumes its direct input row binding internally.
+    {
+        bound_select q;
+        q.tables.push_back(make_bound_table(50, "a", true));
+        q.tables.push_back(make_bound_table(51, "b", true));
+        const auto a_id = col_ref(50, 0, data_type::INT, false, 0, 0);
+        const auto b_id = col_ref(51, 0, data_type::INT, false, 1, 0);
+        q.where.push_back(bound_comparison{a_id, comparison_operator::equal, b_id});
+        q.projection = {a_id};
+        q.columns = {{"id", data_type::INT, false}};
+
+        auto plan = p.build(std::move(q));
+        auto facts = analyzer.analyze(plan);
+        CHECK(facts.queries.size() == 1);
+        const auto& g = plan.queries[0];
+        const auto& nf = facts.queries[0].nodes;
+        CHECK(nf.size() == g.nodes.size());
+
+        const auto& proj = g.at(g.result).get<project_node>();
+        const auto filter_id = proj.input;
+        const auto& flt = g.at(filter_id).get<filter_node>();
+        const auto join_id = flt.input;
+        const auto& cmp = g.at(flt.condition).get<comparison_node>();
+
+        // Column node reads Join's current row only (not Scan 0 / Scan 1).
+        CHECK(nf[cmp.left.value].rows.size() == 1 && nf[cmp.left.value].rows[0].value == join_id.value);
+        CHECK(nf[flt.condition.value].rows.size() == 1 && nf[flt.condition.value].rows[0].value == join_id.value);
+        CHECK(!nf[flt.condition.value].may_raise && !nf[flt.condition.value].contains_subquery);
+
+        // Filter & Project internally bind their input stream, so rows required before open is empty.
+        CHECK(nf[filter_id.value].rows.empty() && nf[filter_id.value].parameters.empty());
+        CHECK(nf[g.result.value].rows.empty() && !nf[g.result.value].may_raise);
+    }
+
+    // 2. 3-level correlated subqueries: parameter/row isolation and error propagation.
+    {
+        auto make_three_level = [&](bool inner_scalar_subquery)
+        {
+            auto q2 = std::make_unique<bound_select>();
+            q2->tables.push_back(make_bound_table(62, "t2", true));
+            const auto t2_id = col_ref(62, 0, data_type::INT, false, 0, 0);
+            const auto q2_t1 = col_ref(61, 0, data_type::INT, false, 0, 1);
+            const auto q2_t0 = col_ref(60, 0, data_type::INT, false, 0, 2);
+            q2->where.push_back(bound_comparison{t2_id, comparison_operator::equal, q2_t1});
+            q2->where.push_back(bound_comparison{t2_id, comparison_operator::equal, q2_t0});
+            if (inner_scalar_subquery)
+            {
+                auto q3 = std::make_unique<bound_select>();
+                q3->tables.push_back(make_bound_table(63, "t3", true));
+                const auto t3_id = col_ref(63, 0, data_type::INT, false, 0, 0);
+                q3->projection = {t3_id};
+                q3->columns = {{"id", data_type::INT, false}};
+                q2->where.push_back(bound_comparison{t2_id, comparison_operator::equal, bound_subquery{std::move(q3)}});
+            }
+            q2->projection = {t2_id};
+            q2->columns = {{"id", data_type::INT, false}};
+
+            auto q1 = std::make_unique<bound_select>();
+            q1->tables.push_back(make_bound_table(61, "t1", true));
+            const auto t1_id = col_ref(61, 0, data_type::INT, false, 0, 0);
+            q1->where.push_back(bound_in{t1_id, bound_subquery{std::move(q2)}});
+            q1->projection = {t1_id};
+            q1->columns = {{"id", data_type::INT, false}};
+
+            bound_select q0;
+            q0.tables.push_back(make_bound_table(60, "t0", true));
+            const auto t0_id = col_ref(60, 0, data_type::INT, false, 0, 0);
+            q0.where.push_back(bound_comparison{t0_id, comparison_operator::equal, bound_subquery{std::move(q1)}});
+            q0.projection = {t0_id};
+            q0.columns = {{"id", data_type::INT, false}};
+            return p.build(std::move(q0));
+        };
+
+        // Without scalar subquery inside Q2: Q1's IN subquery has may_raise == false,
+        // while Q0's scalar subquery has may_raise == true (cardinality error).
+        {
+            auto plan = make_three_level(false);
+            auto facts = analyzer.analyze(plan);
+            const auto& g2 = plan.queries[2];
+            const auto& f2 = facts.queries[2].nodes;
+            CHECK(f2[g2.result.value].rows.empty());
+            CHECK((f2[g2.result.value].parameters == std::vector<std::size_t>{0, 1}));
+            CHECK(!f2[g2.result.value].contains_subquery && !f2[g2.result.value].may_raise);
+
+            const auto& g1 = plan.queries[1];
+            const auto& f1 = facts.queries[1].nodes;
+            const auto& flt1 = g1.at(g1.at(g1.result).get<project_node>().input).get<filter_node>();
+            const auto in_id = flt1.condition;
+            // Callee-local row IDs never leak into caller; caller only depends on its own Scan + param 0.
+            CHECK(f1[in_id.value].rows.size() == 1 && f1[in_id.value].rows[0].value == flt1.input.value);
+            CHECK((f1[in_id.value].parameters == std::vector<std::size_t>{0}));
+            CHECK(f1[in_id.value].contains_subquery && !f1[in_id.value].may_raise);
+            CHECK(f1[g1.result.value].rows.empty() && !f1[g1.result.value].may_raise);
+
+            const auto& g0 = plan.queries[0];
+            const auto& f0 = facts.queries[0].nodes;
+            const auto& flt0 = g0.at(g0.at(g0.result).get<project_node>().input).get<filter_node>();
+            const auto& cmp0 = g0.at(flt0.condition).get<comparison_node>();
+            CHECK(f0[cmp0.right.value].contains_subquery && f0[cmp0.right.value].may_raise);
+            CHECK(f0[g0.result.value].rows.empty() && f0[g0.result.value].parameters.empty());
+            CHECK(f0[g0.result.value].contains_subquery && f0[g0.result.value].may_raise);
+        }
+
+        // With an uncorrelated scalar subquery inside Q2: error property propagates up to Q1's IN subquery.
+        {
+            auto plan = make_three_level(true);
+            auto facts = analyzer.analyze(plan);
+            const auto& g1 = plan.queries[1];
+            const auto& f1 = facts.queries[1].nodes;
+            const auto& flt1 = g1.at(g1.at(g1.result).get<project_node>().input).get<filter_node>();
+            CHECK(f1[flt1.condition.value].contains_subquery && f1[flt1.condition.value].may_raise);
+            CHECK(f1[g1.result.value].may_raise);
+        }
+    }
+
+    // 3. Unreachable node & LIMIT 0 branch are still analyzed; invalid options / bad plan rejected.
+    {
+        auto plan = make_plan();
+        auto& g = plan.queries[0];
+        auto& lim = append<limit_node, rows_output>(g);
+        lim.input = {0};
+        lim.bounds = {0, 0};
+        lim.output->get<rows_output>().columns = one_int;
+        g.result = {1};
+        auto& dead_col = append<column_node>(g);
+        dead_col.input = {0};
+        auto facts = analyzer.analyze(plan);
+        CHECK(facts.queries[0].nodes.size() == 3);
+        CHECK(facts.queries[0].nodes[2].rows.size() == 1 && facts.queries[0].nodes[2].rows[0].value == 0);
+
+        planner_options bad_opts;
+        bad_opts.max_depth = 0;
+        expect(error_code::invalid_argument, [&] { (void)analyzer.analyze(plan, bad_opts); });
+
+        planner_options tight_opts;
+        tight_opts.memory_limit_bytes = 64;
+        expect(error_code::resource_limit, [&] { (void)analyzer.analyze(plan, tight_opts); });
+    }
+}
+
+void optimize_baseline_and_options()
+{
+    planner p;
+    optimizer opt;
+
+    // Multi-table join + subquery -> every Scan gets sequential_access, every Join gets nested_loop.
+    auto inner = std::make_unique<bound_select>();
+    inner->tables.push_back(make_bound_table(72, "c", true));
+    const auto c_id = col_ref(72, 0, data_type::INT, false, 0, 0);
+    inner->projection = {c_id};
+    inner->columns = {{"id", data_type::INT, false}};
+
+    bound_select outer;
+    outer.tables.push_back(make_bound_table(70, "a", true));
+    outer.tables.push_back(make_bound_table(71, "b", true));
+    const auto a_id = col_ref(70, 0, data_type::INT, false, 0, 0);
+    const auto b_id = col_ref(71, 0, data_type::INT, false, 1, 0);
+    outer.where.push_back(bound_comparison{a_id, comparison_operator::equal, b_id});
+    outer.where.push_back(bound_in{a_id, bound_subquery{std::move(inner)}});
+    outer.projection = {a_id};
+    outer.columns = {{"id", data_type::INT, false}};
+
+    auto logical = p.build(std::move(outer));
+    auto physical = opt.optimize(std::move(logical));
+    validate_plan(physical);
+
+    CHECK(physical.queries.size() == 2);
+    CHECK(physical.queries[0].scans.size() == 2);
+    CHECK(physical.queries[0].joins.size() == 1);
+    CHECK(physical.queries[1].scans.size() == 1);
+    CHECK(physical.queries[1].joins.empty());
+    for (const auto& impl : physical.queries)
+    {
+        for (const auto& sc : impl.scans)
+            CHECK(std::holds_alternative<sequential_access>(sc.access));
+        for (const auto& jc : impl.joins)
+            CHECK(jc.algorithm == join_algorithm::nested_loop && !jc.inner_access.has_value());
+    }
+
+    // Invalid optimizer_options or malformed plan -> expected error codes.
+    optimizer_options bad_opt;
+    bad_opt.max_index_ranges = 0;
+    expect(error_code::invalid_argument, [&] { (void)opt.optimize(make_plan(), bad_opt); });
+
+    query_plan bad_plan;
+    expect(error_code::internal_error, [&] { (void)opt.optimize(std::move(bad_plan)); });
+}
+
 } // namespace
 
 int main()
@@ -807,6 +1001,8 @@ int main()
         build_aggregates_and_grouping();
         build_correlated_subqueries();
         build_errors_and_budgets();
+        analyze_dependencies_and_errors();
+        optimize_baseline_and_options();
     }
     catch (const std::exception& error)
     {

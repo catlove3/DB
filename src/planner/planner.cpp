@@ -1417,6 +1417,12 @@ query_id plan_builder::build_query(bound_select query, std::vector<bound_column>
     return frame.id;
 }
 
+bool legal_optimizer_option(const optimizer_options& options)
+{
+    return options.max_index_ranges > 0 && options.max_join_candidates > 0 &&
+           options.max_join_tables > 0;
+}
+
 struct plan_analyzer
 {
     const query_plan& plan;
@@ -1679,6 +1685,288 @@ struct plan_analyzer
         return result;
     }
 };
+
+// ---------- G4 / G5 helpers: index matching and safe graph rewrites ----------
+
+comparison_operator flip_comparison(comparison_operator op) noexcept
+{
+    switch (op)
+    {
+        case comparison_operator::less: return comparison_operator::greater;
+        case comparison_operator::less_equal: return comparison_operator::greater_equal;
+        case comparison_operator::greater: return comparison_operator::less;
+        case comparison_operator::greater_equal: return comparison_operator::less_equal;
+        case comparison_operator::equal: return comparison_operator::equal;
+        case comparison_operator::not_equal: return comparison_operator::not_equal;
+    }
+    return op;
+}
+
+bool is_index_bound_op(comparison_operator op) noexcept
+{
+    return op == comparison_operator::equal ||
+           op == comparison_operator::less ||
+           op == comparison_operator::less_equal ||
+           op == comparison_operator::greater ||
+           op == comparison_operator::greater_equal;
+}
+
+void flatten_and_terms(const query_graph& graph, node_id id, std::vector<node_id>& out)
+{
+    if (const auto* conj = graph.at(id).get_if<and_node>())
+    {
+        for (node_id term : conj->terms)
+            flatten_and_terms(graph, term, out);
+    }
+    else
+    {
+        out.push_back(id);
+    }
+}
+
+bool id_in_list(const std::vector<node_id>& list, node_id target) noexcept
+{
+    for (node_id item : list)
+        if (item.value == target.value)
+            return true;
+    return false;
+}
+
+struct raw_key_bound
+{
+    std::size_t table_ordinal = 0;
+    comparison_operator operation = comparison_operator::equal;
+    node_id operand;
+};
+
+struct ranked_index_match
+{
+    index_access access;
+    bool full_equality = false;
+    std::size_t eq_prefix = 0;
+    int range_score = 0; // 2: lower+upper, 1: one-sided, 0: none
+};
+
+bool is_better_index_match(const ranked_index_match& candidate, const ranked_index_match& best) noexcept
+{
+    if (candidate.full_equality != best.full_equality)
+        return candidate.full_equality;
+    if (candidate.eq_prefix != best.eq_prefix)
+        return candidate.eq_prefix > best.eq_prefix;
+    if (candidate.range_score != best.range_score)
+        return candidate.range_score > best.range_score;
+    return candidate.access.index.id < best.access.index.id;
+}
+
+void validate_access_context(const query_plan& plan, const plan_analysis& analysis,
+                             const access_context& context,
+                             const optimizer_options& optimization,
+                             const planner_options& options)
+{
+    if (!legal_option(options) || !legal_optimizer_option(optimization))
+        throw db_error(error_code::invalid_argument, "invalid access selection options");
+    if (plan.queries.size() != analysis.queries.size() || context.query.value >= plan.queries.size())
+        throw db_error(error_code::internal_error, "invalid query or analysis dimensions");
+    const query_graph& graph = plan.queries[context.query.value];
+    const query_analysis& qfacts = analysis.queries[context.query.value];
+    if (graph.nodes.size() != qfacts.nodes.size())
+        throw db_error(error_code::internal_error, "analysis node count mismatch");
+    if (!graph.at(context.scan).is<scan_node>())
+        throw db_error(error_code::internal_error, "access_context.scan is not a scan_node");
+    if (context.filter.value != invalid_graph_id && !graph.at(context.filter).is<filter_node>())
+        throw db_error(error_code::internal_error, "access_context.filter is not a filter_node");
+    for (node_id row_id : context.available_rows)
+    {
+        if (!graph.at(row_id).is_relation() || row_id.value == context.scan.value)
+            throw db_error(error_code::internal_error, "invalid available_rows entry in access_context");
+    }
+}
+
+// Validate index against scan's table snapshot and organize safe bounds into an index_access.
+std::optional<ranked_index_match> match_index_from_bounds(
+    const scan_node& scan,
+    const index_schema& index,
+    const std::vector<raw_key_bound>& bounds,
+    bool has_unsafe_filter,
+    const optimizer_options& optimization)
+{
+    const table_schema& table = scan.table.schema;
+    if (index.id == invalid_index_id || index.id == 0)
+        throw db_error(error_code::internal_error, "invalid index ID");
+    const auto found = std::find_if(table.indexes.begin(), table.indexes.end(),
+        [&](const index_schema& item) { return item.id == index.id; });
+    if (found == table.indexes.end() ||
+        found->name != index.name || found->columns != index.columns ||
+        found->origin != index.origin || found->file_path != index.file_path ||
+        found->null_policy != index.null_policy || found->state != index.state)
+        throw db_error(error_code::internal_error, "index snapshot differs from scan table");
+
+    if (index.state != index_state::ready ||
+        index.null_policy != index_null_policy::skip_nulls ||
+        index.columns.empty() || has_unsafe_filter || bounds.empty())
+        return std::nullopt;
+
+    std::vector<std::size_t> key_ordinals(index.columns.size(), 0);
+    std::vector<bool> key_nullable(index.columns.size(), true);
+    for (std::size_t k = 0; k < index.columns.size(); ++k)
+    {
+        const column_id cid = index.columns[k];
+        const auto col = std::find_if(table.columns.begin(), table.columns.end(),
+            [&](const column_schema& item) { return item.id == cid; });
+        if (cid == invalid_column_id || cid == 0 || col == table.columns.end())
+            throw db_error(error_code::internal_error, "index references unknown table column");
+        if (col->type != data_type::INT)
+            return std::nullopt; // Only INT keys are matched for index access.
+        key_ordinals[k] = col->ordinal;
+        key_nullable[k] = nullable(table, *col);
+    }
+
+    std::vector<std::vector<index_condition>> by_key(index.columns.size());
+    for (const raw_key_bound& b : bounds)
+    {
+        if (!is_index_bound_op(b.operation))
+            continue;
+        for (std::size_t k = 0; k < index.columns.size(); ++k)
+            if (key_ordinals[k] == b.table_ordinal)
+                by_key[k].push_back(index_condition{k, b.operation, b.operand});
+    }
+
+    std::vector<index_condition> selected;
+    std::vector<bool> constrained(index.columns.size(), false);
+    std::size_t eq_prefix = 0;
+    int range_score = 0;
+
+    for (std::size_t k = 0; k < index.columns.size(); ++k)
+    {
+        if (by_key[k].empty())
+            break;
+
+        bool has_eq = false;
+        bool has_lower = false;
+        bool has_upper = false;
+        for (const index_condition& c : by_key[k])
+        {
+            if (c.operation == comparison_operator::equal)
+                has_eq = true;
+            else if (c.operation == comparison_operator::greater ||
+                     c.operation == comparison_operator::greater_equal)
+                has_lower = true;
+            else if (c.operation == comparison_operator::less ||
+                     c.operation == comparison_operator::less_equal)
+                has_upper = true;
+        }
+
+        for (const index_condition& c : by_key[k])
+        {
+            if (selected.size() >= optimization.max_index_ranges)
+                break;
+            selected.push_back(c);
+        }
+        constrained[k] = true;
+
+        if (has_eq)
+        {
+            ++eq_prefix;
+        }
+        else
+        {
+            range_score = (has_lower && has_upper) ? 2 : ((has_lower || has_upper) ? 1 : 0);
+            break; // Range on key k terminates equality prefix.
+        }
+    }
+
+    if (selected.empty())
+        return std::nullopt;
+
+    // Prove skip_nulls completeness: every unconstrained key column must be NOT NULL.
+    for (std::size_t k = 0; k < index.columns.size(); ++k)
+        if (!constrained[k] && key_nullable[k])
+            return std::nullopt;
+
+    ranked_index_match match;
+    match.access.index = index;
+    match.access.conditions = std::move(selected);
+    match.full_equality = (eq_prefix == index.columns.size());
+    match.eq_prefix = eq_prefix;
+    match.range_score = range_score;
+    return match;
+}
+
+bool operand_is_safe_int(const query_graph& graph, const query_analysis& qfacts,
+                         node_id operand, node_id target_scan,
+                         const std::vector<node_id>& available_rows)
+{
+    const graph_node& node = graph.at(operand);
+    if (!node.is_scalar() || node.is_subquery())
+        return false;
+    if (node.output->get<scalar_output>().type != data_type::INT)
+        return false;
+    const node_dependencies& deps = qfacts.nodes[operand.value];
+    if (deps.may_raise || deps.contains_subquery)
+        return false;
+    for (node_id r : deps.rows)
+    {
+        if (r.value == target_scan.value || !id_in_list(available_rows, r))
+            return false;
+    }
+    return true;
+}
+
+std::optional<ranked_index_match> match_index_internal(
+    const query_plan& plan, const plan_analysis& analysis,
+    const access_context& context, const index_schema& index,
+    const optimizer_options& optimization, const planner_options& options)
+{
+    validate_access_context(plan, analysis, context, optimization, options);
+    const query_graph& graph = plan.queries[context.query.value];
+    const query_analysis& qfacts = analysis.queries[context.query.value];
+    const scan_node& scan = graph.at(context.scan).get<scan_node>();
+
+    // Always validate index snapshot against scan table even when filter is absent.
+    if (context.filter.value == invalid_graph_id)
+        return match_index_from_bounds(scan, index, {}, false, optimization);
+
+    const filter_node& flt = graph.at(context.filter).get<filter_node>();
+    std::vector<node_id> conjuncts;
+    flatten_and_terms(graph, flt.condition, conjuncts);
+
+    bool has_unsafe_filter = false;
+    for (node_id term : conjuncts)
+    {
+        if (qfacts.nodes[term.value].may_raise)
+        {
+            has_unsafe_filter = true;
+            break;
+        }
+    }
+
+    std::vector<raw_key_bound> bounds;
+    if (!has_unsafe_filter)
+    {
+        for (node_id term : conjuncts)
+        {
+            const auto* cmp = graph.at(term).get_if<comparison_node>();
+            if (!cmp || !is_index_bound_op(cmp->operation))
+                continue;
+
+            const auto* lcol = graph.at(cmp->left).get_if<column_node>();
+            const auto* rcol = graph.at(cmp->right).get_if<column_node>();
+
+            if (lcol && lcol->input.value == context.scan.value &&
+                operand_is_safe_int(graph, qfacts, cmp->right, context.scan, context.available_rows))
+            {
+                bounds.push_back({lcol->ordinal, cmp->operation, cmp->right});
+            }
+            else if (rcol && rcol->input.value == context.scan.value &&
+                     operand_is_safe_int(graph, qfacts, cmp->left, context.scan, context.available_rows))
+            {
+                bounds.push_back({rcol->ordinal, flip_comparison(cmp->operation), cmp->left});
+            }
+        }
+    }
+
+    return match_index_from_bounds(scan, index, bounds, has_unsafe_filter, optimization);
+}
 
 } // namespace
 
@@ -2190,6 +2478,38 @@ plan_analysis graph_analyzer::analyze(const query_plan& plan, planner_options op
 */
 
 
+physical_plan optimizer::optimize(query_plan plan, optimizer_options optimization,
+                                  planner_options options) const
+{
+    if (!legal_option(options) || !legal_optimizer_option(optimization))
+        throw db_error(error_code::invalid_argument, "invalid optimizer or planner options");
+
+    validate_plan(plan, options);
+    const plan_analysis analysis = graph_analyzer{}.analyze(plan, options);
+    if (analysis.queries.size() != plan.queries.size())
+        throw db_error(error_code::internal_error, "analysis query count mismatch");
+
+    physical_plan result;
+    result.graph = std::move(plan);
+    result.queries.resize(result.graph.queries.size());
+
+    for (std::size_t q = 0; q < result.graph.queries.size(); ++q)
+    {
+        const auto& nodes = result.graph.queries[q].nodes;
+        auto& impl = result.queries[q];
+        for (std::size_t n = 0; n < nodes.size(); ++n)
+        {
+            if (nodes[n]->is<scan_node>())
+                impl.scans.push_back({node_id{n}, sequential_access{}});
+            else if (nodes[n]->is<join_node>())
+                impl.joins.push_back({node_id{n}, join_algorithm::nested_loop, std::nullopt});
+        }
+    }
+
+    validate_plan(result, options);
+    return result;
+}
+
 /*
     CLASS : ACCESS PATH SELECTOR                             [G4]
     docs:
@@ -2250,5 +2570,37 @@ plan_analysis graph_analyzer::analyze(const query_plan& plan, planner_options op
         result sets are not scalar bounds. Range normalization stays in execution.
 */
 
+std::optional<index_access> access_path_selector::match_index(
+    const query_plan& plan, const plan_analysis& analysis,
+    const access_context& context, const index_schema& index,
+    optimizer_options optimization, planner_options options) const
+{
+    auto matched = match_index_internal(plan, analysis, context, index, optimization, options);
+    if (!matched)
+        return std::nullopt;
+    return std::move(matched->access);
+}
+
+table_access access_path_selector::choose_scan(
+    const query_plan& plan, const plan_analysis& analysis,
+    const access_context& context, optimizer_options optimization,
+    planner_options options) const
+{
+    validate_access_context(plan, analysis, context, optimization, options);
+    if (!optimization.enable_index_scan || context.filter.value == invalid_graph_id)
+        return sequential_access{};
+
+    const scan_node& scan = plan.queries[context.query.value].at(context.scan).get<scan_node>();
+    std::optional<ranked_index_match> best;
+    for (const index_schema& idx : scan.table.schema.indexes)
+    {
+        auto matched = match_index_internal(plan, analysis, context, idx, optimization, options);
+        if (matched && (!best || is_better_index_match(*matched, *best)))
+            best = std::move(matched);
+    }
+    if (!best)
+        return sequential_access{};
+    return std::move(best->access);
+}
 
 } // namespace db
