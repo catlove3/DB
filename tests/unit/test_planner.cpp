@@ -1092,32 +1092,79 @@ void g4_index_matching_and_selection()
         CHECK(acc.index.id == 30 && acc.conditions.size() == 3);
     }
 
-    // 3. Filter with may_raise scalar subquery must reject index scan to preserve error timing.
+    // 3. Short-circuit error safety with may_raise scalar subquery:
+    //    - Non-null PK = non-null literal BEFORE subquery -> SAFE to use PK index!
+    //    - Subquery BEFORE PK = 7 -> REJECTED (would skip errors on non-matching rows).
+    //    - Nullable key a = 7 BEFORE subquery -> REJECTED (UNKNOWN does not short-circuit AND).
     {
-        auto sub = std::make_unique<bound_select>();
-        sub->tables.push_back(make_indexed_table(81, "u"));
-        const auto u_id = col_ref(81, 0, data_type::INT, false);
-        sub->projection = {u_id};
-        sub->columns = {{"id", data_type::INT, false}};
+        auto make_sub = []()
+        {
+            auto sub = std::make_unique<bound_select>();
+            sub->tables.push_back(make_indexed_table(81, "u"));
+            const auto u_id = col_ref(81, 0, data_type::INT, false);
+            sub->projection = {u_id};
+            sub->columns = {{"id", data_type::INT, false}};
+            return bound_subquery{std::move(sub)};
+        };
 
-        bound_select q;
-        q.tables.push_back(make_indexed_table(80, "t"));
         const auto id = col_ref(80, 0, data_type::INT, false);
+        const auto a = col_ref(80, 1, data_type::INT, true);
         const auto b = col_ref(80, 2, data_type::INT, false);
-        q.where.push_back(bound_comparison{id, comparison_operator::equal, value{std::int32_t{7}}});
-        q.where.push_back(bound_comparison{b, comparison_operator::equal, bound_subquery{std::move(sub)}});
-        q.projection = {id};
-        q.columns = {{"id", data_type::INT, false}};
-
-        auto plan = p.build(std::move(q));
-        auto facts = analyzer.analyze(plan);
-        const auto& g = plan.queries[0];
-        const auto flt_id = g.at(g.result).get<project_node>().input;
-        const auto scan_id = g.at(flt_id).get<filter_node>().input;
-        access_context ctx{query_id{0}, scan_id, flt_id, {}};
         optimizer_options enabled;
         enabled.enable_index_scan = true;
-        CHECK(std::holds_alternative<sequential_access>(selector.choose_scan(plan, facts, ctx, enabled)));
+
+        // Case A: id = 7 BEFORE subquery -> safe index scan on pk_id (10).
+        {
+            bound_select q;
+            q.tables.push_back(make_indexed_table(80, "t"));
+            q.where.push_back(bound_comparison{id, comparison_operator::equal, value{std::int32_t{7}}});
+            q.where.push_back(bound_comparison{b, comparison_operator::equal, make_sub()});
+            q.projection = {id};
+            q.columns = {{"id", data_type::INT, false}};
+            auto plan = p.build(std::move(q));
+            auto facts = analyzer.analyze(plan);
+            const auto& g = plan.queries[0];
+            const auto flt_id = g.at(g.result).get<project_node>().input;
+            const auto scan_id = g.at(flt_id).get<filter_node>().input;
+            access_context ctx{query_id{0}, scan_id, flt_id, {}};
+            auto chosen = selector.choose_scan(plan, facts, ctx, enabled);
+            CHECK(std::holds_alternative<index_access>(chosen));
+            CHECK(std::get<index_access>(chosen).index.id == 10);
+        }
+
+        // Case B: subquery BEFORE id = 7 -> must stay sequential_access.
+        {
+            bound_select q;
+            q.tables.push_back(make_indexed_table(80, "t"));
+            q.where.push_back(bound_comparison{b, comparison_operator::equal, make_sub()});
+            q.where.push_back(bound_comparison{id, comparison_operator::equal, value{std::int32_t{7}}});
+            q.projection = {id};
+            q.columns = {{"id", data_type::INT, false}};
+            auto plan = p.build(std::move(q));
+            auto facts = analyzer.analyze(plan);
+            const auto& g = plan.queries[0];
+            const auto flt_id = g.at(g.result).get<project_node>().input;
+            const auto scan_id = g.at(flt_id).get<filter_node>().input;
+            access_context ctx{query_id{0}, scan_id, flt_id, {}};
+            CHECK(std::holds_alternative<sequential_access>(selector.choose_scan(plan, facts, ctx, enabled)));
+        }
+
+        // Case C: nullable a = 7 BEFORE subquery -> must stay sequential_access.
+        {
+            bound_select q;
+            q.tables.push_back(make_indexed_table(80, "t"));
+            q.where.push_back(bound_comparison{a, comparison_operator::equal, value{std::int32_t{7}}});
+            q.where.push_back(bound_comparison{b, comparison_operator::equal, make_sub()});
+            q.projection = {id};
+            q.columns = {{"id", data_type::INT, false}};
+            auto plan = p.build(std::move(q));
+            auto facts = analyzer.analyze(plan);
+            const auto& g = plan.queries[0];
+            const auto flt_id = g.at(g.result).get<project_node>().input;
+            const auto scan_id = g.at(flt_id).get<filter_node>().input;
+            access_context ctx{query_id{0}, scan_id, flt_id, {}};
+            CHECK(std::holds_alternative<sequential_access>(selector.choose_scan(plan, facts, ctx, enabled)));
+        }
     }
 }
 
@@ -1126,50 +1173,80 @@ void g5_predicate_pushdown_and_index_scan()
     planner p;
     optimizer opt;
 
-    bound_select q;
-    q.tables.push_back(make_indexed_table(90, "a"));
-    q.tables.push_back(make_indexed_table(91, "b"));
-    const auto a_id = col_ref(90, 0, data_type::INT, false, 0, 0);
-    const auto b_id = col_ref(91, 0, data_type::INT, false, 1, 0);
-    const auto b_name = col_ref(91, 3, data_type::VARCHAR, true, 1, 0);
-    q.where.push_back(bound_comparison{a_id, comparison_operator::equal, b_id});
-    q.where.push_back(bound_comparison{a_id, comparison_operator::equal, value{std::int32_t{42}}});
-    q.where.push_back(bound_comparison{b_id, comparison_operator::greater_equal, value{std::int32_t{10}}});
-    q.projection = {a_id, b_name};
-    q.columns = {{"id", data_type::INT, false}, {"name", data_type::VARCHAR, true}};
-
-    optimizer_options opts;
-    opts.enable_predicate_pushdown = true;
-    opts.enable_index_scan = true;
-    auto physical = opt.optimize(p.build(std::move(q)), opts);
-    validate_plan(physical);
-
-    // Both single-table predicates were pushed below Join and matched pk_id indexes!
-    CHECK(physical.queries[0].scans.size() == 2);
-    for (const auto& sc : physical.queries[0].scans)
+    // 1. Equivalence-class propagation: WHERE a.id = b.id AND a.id = 42 derives b.id = 42 too!
     {
-        CHECK(std::holds_alternative<index_access>(sc.access));
-        CHECK(std::get<index_access>(sc.access).index.id == 10);
+        bound_select q;
+        q.tables.push_back(make_indexed_table(90, "a"));
+        q.tables.push_back(make_indexed_table(91, "b"));
+        const auto a_id = col_ref(90, 0, data_type::INT, false, 0, 0);
+        const auto b_id = col_ref(91, 0, data_type::INT, false, 1, 0);
+        const auto b_name = col_ref(91, 3, data_type::VARCHAR, true, 1, 0);
+        q.where.push_back(bound_comparison{a_id, comparison_operator::equal, b_id});
+        q.where.push_back(bound_comparison{a_id, comparison_operator::equal, value{std::int32_t{42}}});
+        q.projection = {a_id, b_name};
+        q.columns = {{"id", data_type::INT, false}, {"name", data_type::VARCHAR, true}};
+
+        optimizer_options opts;
+        opts.enable_predicate_pushdown = true;
+        opts.enable_index_scan = true;
+        auto physical = opt.optimize(p.build(std::move(q)), opts);
+        validate_plan(physical);
+
+        // Both a and b got pushed-down filters and matched pk_id indexes (via equivalence propagation)!
+        CHECK(physical.queries[0].scans.size() == 2);
+        for (const auto& sc : physical.queries[0].scans)
+        {
+            CHECK(std::holds_alternative<index_access>(sc.access));
+            CHECK(std::get<index_access>(sc.access).index.id == 10);
+        }
     }
 
-    // Safety: do NOT push predicates down when Filter contains a may_raise scalar subquery.
-    auto sub = std::make_unique<bound_select>();
-    sub->tables.push_back(make_indexed_table(92, "c"));
-    sub->projection = {col_ref(92, 0, data_type::INT, false)};
-    sub->columns = {{"id", data_type::INT, false}};
+    // 2. Short-circuit safety in pushdown:
+    //    - Subquery BEFORE a.id = 42 -> must NOT push a.id = 42!
+    //    - Non-null a.id = 42 BEFORE subquery -> safe to push a.id = 42 to Scan(a)!
+    {
+        auto make_sub = []()
+        {
+            auto sub = std::make_unique<bound_select>();
+            sub->tables.push_back(make_indexed_table(92, "c"));
+            sub->projection = {col_ref(92, 0, data_type::INT, false)};
+            sub->columns = {{"id", data_type::INT, false}};
+            return bound_subquery{std::move(sub)};
+        };
 
-    bound_select unsafe_q;
-    unsafe_q.tables.push_back(make_indexed_table(90, "a"));
-    unsafe_q.tables.push_back(make_indexed_table(91, "b"));
-    unsafe_q.where.push_back(bound_comparison{a_id, comparison_operator::equal, value{std::int32_t{42}}});
-    unsafe_q.where.push_back(bound_comparison{b_id, comparison_operator::equal, bound_subquery{std::move(sub)}});
-    unsafe_q.projection = {a_id};
-    unsafe_q.columns = {{"id", data_type::INT, false}};
+        const auto a_id = col_ref(90, 0, data_type::INT, false, 0, 0);
+        const auto b_id = col_ref(91, 0, data_type::INT, false, 1, 0);
+        optimizer_options opts;
+        opts.enable_predicate_pushdown = true;
+        opts.enable_index_scan = true;
 
-    auto unsafe_phys = opt.optimize(p.build(std::move(unsafe_q)), opts);
-    validate_plan(unsafe_phys);
-    for (const auto& sc : unsafe_phys.queries[0].scans)
-        CHECK(std::holds_alternative<sequential_access>(sc.access));
+        bound_select unsafe_q;
+        unsafe_q.tables.push_back(make_indexed_table(90, "a"));
+        unsafe_q.tables.push_back(make_indexed_table(91, "b"));
+        unsafe_q.where.push_back(bound_comparison{b_id, comparison_operator::equal, make_sub()});
+        unsafe_q.where.push_back(bound_comparison{a_id, comparison_operator::equal, value{std::int32_t{42}}});
+        unsafe_q.projection = {a_id};
+        unsafe_q.columns = {{"id", data_type::INT, false}};
+        auto unsafe_phys = opt.optimize(p.build(std::move(unsafe_q)), opts);
+        validate_plan(unsafe_phys);
+        for (const auto& sc : unsafe_phys.queries[0].scans)
+            CHECK(std::holds_alternative<sequential_access>(sc.access));
+
+        bound_select safe_prefix_q;
+        safe_prefix_q.tables.push_back(make_indexed_table(90, "a"));
+        safe_prefix_q.tables.push_back(make_indexed_table(91, "b"));
+        safe_prefix_q.where.push_back(bound_comparison{a_id, comparison_operator::equal, value{std::int32_t{42}}});
+        safe_prefix_q.where.push_back(bound_comparison{b_id, comparison_operator::equal, make_sub()});
+        safe_prefix_q.projection = {a_id};
+        safe_prefix_q.columns = {{"id", data_type::INT, false}};
+        auto safe_phys = opt.optimize(p.build(std::move(safe_prefix_q)), opts);
+        validate_plan(safe_phys);
+        std::size_t idx_count = 0;
+        for (const auto& sc : safe_phys.queries[0].scans)
+            if (std::holds_alternative<index_access>(sc.access))
+                ++idx_count;
+        CHECK(idx_count == 1);
+    }
 }
 
 void g5_full_pipeline_reorder_prune_and_index_join()
@@ -1177,9 +1254,9 @@ void g5_full_pipeline_reorder_prune_and_index_join()
     planner p;
     optimizer opt;
 
-    // 3-table join: SELECT a.id, c.name FROM a, b, c
-    // WHERE a.id = c.b AND b.id = c.id AND c.id = 7;
-    // Original order (a, b, c) has a Cartesian product Join(a, b) and c last!
+    // 1. 3-table join: SELECT a.id, c.name FROM a, b, c
+    //    WHERE a.id = c.b AND b.id = c.id AND c.id = 7;
+    //    Original order (a, b, c) has a Cartesian product Join(a, b) and c last!
     bound_select q;
     q.tables.push_back(make_indexed_table(100, "a"));
     q.tables.push_back(make_indexed_table(101, "b"));
@@ -1211,13 +1288,19 @@ void g5_full_pipeline_reorder_prune_and_index_join()
     const auto& out_cols = g.at(g.result).output->get<rows_output>().columns;
     CHECK(out_cols.size() == 2 && out_cols[0].label == "id" && out_cols[1].label == "name");
 
-    // Table c got pushed-down filter + IndexScan; both joins got index_nested_loop!
+    // Verify no stacked Filter(Filter(...)) layers exist.
+    for (const auto& node : g.nodes)
+        if (const auto* flt = node->get_if<filter_node>())
+            CHECK(!g.at(flt->input).is<filter_node>());
+
+    // Table c got pushed-down c.id = 7 AND table b got propagated b.id = 7 -> both match IndexScan!
     std::size_t index_scans = 0;
     for (const auto& sc : physical.queries[0].scans)
         if (std::holds_alternative<index_access>(sc.access))
             ++index_scans;
-    CHECK(index_scans == 1);
+    CHECK(index_scans == 2);
 
+    // Both joins choose index_nested_loop!
     CHECK(physical.queries[0].joins.size() == 2);
     for (const auto& jc : physical.queries[0].joins)
     {
@@ -1225,7 +1308,27 @@ void g5_full_pipeline_reorder_prune_and_index_join()
         CHECK(jc.inner_access.has_value() && jc.inner_access->index.id == 10);
     }
 
-    // Column pruning before Sort on a wide table: SELECT id FROM w ORDER BY b DESC.
+    // 2. Non-indexed join with enable_index_join = true falls back to block_nested_loop (not nested_loop).
+    {
+        bound_select bnl_q;
+        bnl_q.tables.push_back(make_indexed_table(100, "a"));
+        bnl_q.tables.push_back(make_indexed_table(101, "b"));
+        const auto a_name = col_ref(100, 3, data_type::VARCHAR, true, 0, 0);
+        const auto b_name = col_ref(101, 3, data_type::VARCHAR, true, 1, 0);
+        bnl_q.where.push_back(bound_comparison{a_name, comparison_operator::equal, b_name});
+        bnl_q.projection = {a_id};
+        bnl_q.columns = {{"id", data_type::INT, false}};
+
+        optimizer_options join_opt;
+        join_opt.enable_index_join = true;
+        auto bnl_phys = opt.optimize(p.build(std::move(bnl_q)), join_opt);
+        validate_plan(bnl_phys);
+        CHECK(bnl_phys.queries[0].joins.size() == 1);
+        CHECK(bnl_phys.queries[0].joins[0].algorithm == join_algorithm::block_nested_loop);
+        CHECK(!bnl_phys.queries[0].joins[0].inner_access.has_value());
+    }
+
+    // 3. Column pruning before Sort on a wide table: SELECT id FROM w ORDER BY b DESC.
     bound_select sort_q;
     sort_q.tables.push_back(make_indexed_table(110, "w")); // 4 columns: id, a, b, name
     const auto w_id = col_ref(110, 0, data_type::INT, false);
