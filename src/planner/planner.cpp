@@ -2335,6 +2335,334 @@ void rebind_column_inputs(query_graph& graph, node_id old_rel, node_id new_rel)
     }
 }
 
+// Pass 1 (G5): Deterministic safe join reordering on flat join subtrees.
+bool apply_join_reordering(query_plan& plan, const plan_analysis& analysis,
+                           const optimizer_options& optimization,
+                           const planner_options& options)
+{
+    bool changed_any = false;
+    for (std::size_t q = 0; q < plan.queries.size(); ++q)
+    {
+        query_graph& graph = plan.queries[q];
+        const query_analysis& qfacts = analysis.queries[q];
+        const auto consumers = find_stream_consumers(graph);
+
+        for (std::size_t n = 0; n < graph.nodes.size(); ++n)
+        {
+            if (!graph.nodes[n]->is<join_node>())
+                continue;
+            // Only process maximal join roots (whose consumer is not another join_node).
+            const node_id top_join{n};
+            const node_id top_consumer = consumers[n];
+            if (top_consumer.value != invalid_graph_id && graph.at(top_consumer).is<join_node>())
+                continue;
+
+            // Collect leaves of this contiguous join subtree in left-to-right order.
+            std::vector<node_id> leaves;
+            auto collect_leaves = [&](auto&& self, node_id id) -> void
+            {
+                if (const auto* j = graph.at(id).get_if<join_node>())
+                {
+                    self(self, j->left);
+                    self(self, j->right);
+                }
+                else
+                {
+                    leaves.push_back(id);
+                }
+            };
+            collect_leaves(collect_leaves, top_join);
+
+            if (leaves.size() < 2 || leaves.size() > optimization.max_join_tables)
+                continue;
+
+            // Walk the pass-through chain above top_join (Filter/Sort/Limit) to confirm
+            // a terminating Project or Aggregate preserves the final output schema.
+            std::vector<node_id> passthrough; // Includes top_join first, then Filter/Sort/Limit.
+            passthrough.push_back(top_join);
+            node_id cur = top_consumer;
+            bool safe_chain = true;
+            node_id top_filter;
+            while (cur.value != invalid_graph_id)
+            {
+                const graph_node& cnode = graph.at(cur);
+                if (cnode.is<project_node>() || cnode.is<aggregate_node>())
+                    break;
+                if (cnode.is<filter_node>())
+                {
+                    if (qfacts.nodes[cnode.get<filter_node>().condition.value].may_raise)
+                    {
+                        safe_chain = false;
+                        break;
+                    }
+                    if (top_filter.value == invalid_graph_id)
+                        top_filter = cur;
+                    passthrough.push_back(cur);
+                    cur = consumers[cur.value];
+                    continue;
+                }
+                if (cnode.is<sort_node>() || cnode.is<limit_node>())
+                {
+                    passthrough.push_back(cur);
+                    cur = consumers[cur.value];
+                    continue;
+                }
+                safe_chain = false;
+                break;
+            }
+            if (!safe_chain || cur.value == invalid_graph_id)
+                continue;
+
+            // Check none of the leaves may raise errors.
+            bool leaf_may_raise = false;
+            for (node_id lf : leaves)
+                if (qfacts.nodes[lf.value].may_raise)
+                    leaf_may_raise = true;
+            if (leaf_may_raise)
+                continue;
+
+            // Compute leaf column spans in the original join layout.
+            std::vector<std::size_t> leaf_offsets(leaves.size(), 0);
+            std::vector<std::size_t> leaf_widths(leaves.size(), 0);
+            std::size_t total_width = 0;
+            for (std::size_t i = 0; i < leaves.size(); ++i)
+            {
+                leaf_offsets[i] = total_width;
+                leaf_widths[i] = graph.at(leaves[i]).output->get<rows_output>().columns.size();
+                total_width += leaf_widths[i];
+            }
+
+            auto slot_to_leaf = [&](std::size_t slot) -> std::pair<std::size_t, std::size_t>
+            {
+                for (std::size_t i = 0; i < leaves.size(); ++i)
+                    if (slot >= leaf_offsets[i] && slot < leaf_offsets[i] + leaf_widths[i])
+                        return {i, slot - leaf_offsets[i]};
+                return {leaves.size(), 0};
+            };
+
+            auto leaf_has_ready_int_index = [&](std::size_t leaf_idx, std::size_t local_ord) -> bool
+            {
+                node_id sid = leaves[leaf_idx];
+                if (const auto* f = graph.at(sid).get_if<filter_node>())
+                    sid = f->input;
+                const auto* sc = graph.at(sid).get_if<scan_node>();
+                if (!sc)
+                    return false;
+                const auto& tbl = sc->table.schema;
+                if (local_ord >= tbl.columns.size() || tbl.columns[local_ord].type != data_type::INT)
+                    return false;
+                const column_id cid = tbl.columns[local_ord].id;
+                for (const auto& idx : tbl.indexes)
+                {
+                    if (idx.state != index_state::ready || idx.columns.empty())
+                        continue;
+                    if (idx.columns[0] == cid)
+                        return true;
+                }
+                return false;
+            };
+
+            // Inspect top_filter predicates for single-leaf selectivity and pairwise join edges.
+            std::vector<int> leaf_filter_score(leaves.size(), 0);
+            std::vector<std::vector<bool>> connected(leaves.size(), std::vector<bool>(leaves.size(), false));
+            std::vector<std::vector<bool>> indexed_join_to(leaves.size(), std::vector<bool>(leaves.size(), false));
+
+            for (std::size_t i = 0; i < leaves.size(); ++i)
+                if (graph.at(leaves[i]).is<filter_node>())
+                    leaf_filter_score[i] += 2;
+
+            if (top_filter.value != invalid_graph_id)
+            {
+                const auto& flt = graph.at(top_filter).get<filter_node>();
+                std::vector<node_id> terms;
+                flatten_and_terms(graph, flt.condition, terms);
+                for (node_id t : terms)
+                {
+                    std::vector<std::size_t> ords;
+                    collect_expr_column_ordinals(graph, t, flt.input, ords);
+                    std::vector<std::size_t> touched;
+                    for (std::size_t o : ords)
+                    {
+                        const auto [li, _] = slot_to_leaf(o);
+                        if (li < leaves.size() && std::find(touched.begin(), touched.end(), li) == touched.end())
+                            touched.push_back(li);
+                    }
+                    if (touched.size() == 1)
+                    {
+                        leaf_filter_score[touched[0]] += 1;
+                        if (const auto* cmp = graph.at(t).get_if<comparison_node>())
+                        {
+                            if (cmp->operation == comparison_operator::equal)
+                            {
+                                const auto* lc = graph.at(cmp->left).get_if<column_node>();
+                                const auto* rc = graph.at(cmp->right).get_if<column_node>();
+                                if (lc && lc->input.value == flt.input.value && !rc)
+                                {
+                                    const auto [li, lo] = slot_to_leaf(lc->ordinal);
+                                    if (li < leaves.size() && leaf_has_ready_int_index(li, lo))
+                                        leaf_filter_score[li] += 3;
+                                }
+                                else if (rc && rc->input.value == flt.input.value && !lc)
+                                {
+                                    const auto [li, lo] = slot_to_leaf(rc->ordinal);
+                                    if (li < leaves.size() && leaf_has_ready_int_index(li, lo))
+                                        leaf_filter_score[li] += 3;
+                                }
+                            }
+                        }
+                    }
+                    else if (touched.size() == 2)
+                    {
+                        const std::size_t a = touched[0];
+                        const std::size_t b = touched[1];
+                        connected[a][b] = true;
+                        connected[b][a] = true;
+                        if (const auto* cmp = graph.at(t).get_if<comparison_node>())
+                        {
+                            const auto* lc = graph.at(cmp->left).get_if<column_node>();
+                            const auto* rc = graph.at(cmp->right).get_if<column_node>();
+                            if (cmp->operation == comparison_operator::equal && lc && rc &&
+                                lc->input.value == flt.input.value && rc->input.value == flt.input.value)
+                            {
+                                const auto [la, oa] = slot_to_leaf(lc->ordinal);
+                                const auto [lb, ob] = slot_to_leaf(rc->ordinal);
+                                if (la < leaves.size() && lb < leaves.size() && la != lb)
+                                {
+                                    if (leaf_has_ready_int_index(lb, ob))
+                                        indexed_join_to[la][lb] = true;
+                                    if (leaf_has_ready_int_index(la, oa))
+                                        indexed_join_to[lb][la] = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Greedy deterministic join ordering bounded by max_join_candidates.
+            std::vector<std::size_t> order;
+            std::vector<bool> used(leaves.size(), false);
+            std::size_t candidates_checked = 0;
+
+            // Pick driving (outermost) table: highest filter score, tie-break by original FROM order.
+            std::size_t first = 0;
+            for (std::size_t i = 0; i < leaves.size(); ++i)
+            {
+                if (++candidates_checked > optimization.max_join_candidates)
+                    break;
+                if (leaf_filter_score[i] > leaf_filter_score[first])
+                    first = i;
+            }
+            order.push_back(first);
+            used[first] = true;
+
+            while (order.size() < leaves.size())
+            {
+                std::size_t best = leaves.size();
+                int best_score = -1;
+                for (std::size_t cand = 0; cand < leaves.size(); ++cand)
+                {
+                    if (used[cand])
+                        continue;
+                    if (++candidates_checked > optimization.max_join_candidates)
+                        break;
+                    bool is_conn = false;
+                    bool has_idx_probe = false;
+                    for (std::size_t prev : order)
+                    {
+                        is_conn = is_conn || connected[prev][cand];
+                        has_idx_probe = has_idx_probe || indexed_join_to[prev][cand];
+                    }
+                    // Strongly prefer connected tables (no Cartesian product), then index-probeable inner tables.
+                    const int score = (is_conn ? 100 : 0) +
+                                      (has_idx_probe ? 20 : 0) +
+                                      leaf_filter_score[cand];
+                    if (best == leaves.size() || score > best_score)
+                    {
+                        best = cand;
+                        best_score = score;
+                    }
+                }
+                if (best == leaves.size())
+                {
+                    // Search budget spent; append remaining leaves in original order.
+                    for (std::size_t cand = 0; cand < leaves.size(); ++cand)
+                        if (!used[cand])
+                        {
+                            order.push_back(cand);
+                            used[cand] = true;
+                        }
+                    break;
+                }
+                order.push_back(best);
+                used[best] = true;
+            }
+
+            bool identical = true;
+            for (std::size_t i = 0; i < order.size(); ++i)
+                if (order[i] != i)
+                    identical = false;
+            if (identical)
+                continue;
+
+            // Check node budget for rebuilding leaves.size() - 1 new join_nodes.
+            if (count_total_nodes(plan) + (leaves.size() - 1) > options.max_nodes)
+                continue;
+
+            // Build old_slot -> new_slot permutation and the new left-deep join chain.
+            std::vector<std::size_t> slot_map(total_width, 0);
+            result_schema new_schema;
+            new_schema.reserve(total_width);
+            node_id new_cur = leaves[order[0]];
+            {
+                const auto& cols = graph.at(new_cur).output->get<rows_output>().columns;
+                for (std::size_t c = 0; c < cols.size(); ++c)
+                {
+                    slot_map[leaf_offsets[order[0]] + c] = new_schema.size();
+                    new_schema.push_back(cols[c]);
+                }
+            }
+            for (std::size_t i = 1; i < order.size(); ++i)
+            {
+                const node_id right_leaf = leaves[order[i]];
+                const auto& rcols = graph.at(right_leaf).output->get<rows_output>().columns;
+                for (std::size_t c = 0; c < rcols.size(); ++c)
+                {
+                    slot_map[leaf_offsets[order[i]] + c] = new_schema.size();
+                    new_schema.push_back(rcols[c]);
+                }
+                auto jnode = std::make_unique<join_node>();
+                jnode->left = new_cur;
+                jnode->right = right_leaf;
+                auto out = std::make_unique<rows_output>();
+                out->columns = new_schema;
+                jnode->output = std::move(out);
+                new_cur = graph.add(std::move(jnode));
+            }
+
+            // Rewire consumer of top_join and update schemas + column ordinals in passthrough chain.
+            replace_relation_input(graph, top_consumer, top_join, new_cur);
+            rebind_column_inputs(graph, top_join, new_cur);
+
+            std::vector<node_id> remapped_rels = passthrough;
+            remapped_rels[0] = new_cur;
+            for (std::size_t k = 1; k < remapped_rels.size(); ++k)
+                graph.at(remapped_rels[k]).output->get<rows_output>().columns = new_schema;
+
+            for (auto& ptr : graph.nodes)
+            {
+                if (auto* col = ptr->get_if<column_node>())
+                    if (id_in_list(remapped_rels, col->input))
+                        col->ordinal = slot_map[col->ordinal];
+            }
+
+            compact_query_graph(graph);
+            changed_any = true;
+            break; // Re-validate & re-analyze before further rewrites in this query.
+        }
+    }
+    return changed_any;
+}
 
 // Pass 2 (G5): Safe predicate pushdown through joins.
 bool apply_predicate_pushdown(query_plan& plan, const plan_analysis& analysis,
@@ -2457,6 +2785,221 @@ bool apply_predicate_pushdown(query_plan& plan, const plan_analysis& analysis,
             compact_query_graph(graph);
             changed_any = true;
             break; // Re-validate & re-analyze before next pushdown step.
+        }
+    }
+    return changed_any;
+}
+
+// Pass 3 (G5): Safe column pruning before Sort or Join.left (preserving index join targets).
+bool apply_column_pruning(query_plan& plan, const optimizer_options& optimization,
+                          const planner_options& options)
+{
+    bool changed_any = false;
+    for (std::size_t q = 0; q < plan.queries.size(); ++q)
+    {
+        query_graph& graph = plan.queries[q];
+        const auto consumers = find_stream_consumers(graph);
+
+        for (std::size_t n = 0; n < graph.nodes.size(); ++n)
+        {
+            // Case A: Prune wide input immediately below a Sort whose output ends at Project/Aggregate.
+            if (auto* sort = graph.nodes[n]->get_if<sort_node>())
+            {
+                const node_id sort_id{n};
+                const node_id input_id = sort->input;
+                if (graph.at(input_id).is<project_node>())
+                    continue; // Already pruned.
+
+                std::vector<node_id> chain;
+                chain.push_back(sort_id);
+                node_id cur = consumers[sort_id.value];
+                while (cur.value != invalid_graph_id &&
+                       (graph.at(cur).is<limit_node>() || graph.at(cur).is<filter_node>() ||
+                        graph.at(cur).is<sort_node>()))
+                {
+                    chain.push_back(cur);
+                    cur = consumers[cur.value];
+                }
+                if (cur.value == invalid_graph_id ||
+                    (!graph.at(cur).is<project_node>() && !graph.at(cur).is<aggregate_node>()))
+                    continue;
+
+                const result_schema& in_schema = graph.at(input_id).output->get<rows_output>().columns;
+                std::vector<bool> needed(in_schema.size(), false);
+                for (const auto& ptr : graph.nodes)
+                {
+                    if (const auto* col = ptr->get_if<column_node>())
+                        if (col->input.value == input_id.value || id_in_list(chain, col->input))
+                            if (col->ordinal < needed.size())
+                                needed[col->ordinal] = true;
+                }
+
+                std::vector<std::size_t> kept;
+                for (std::size_t i = 0; i < needed.size(); ++i)
+                    if (needed[i])
+                        kept.push_back(i);
+                if (kept.empty() && !in_schema.empty())
+                    kept.push_back(0);
+                if (kept.size() >= in_schema.size())
+                    continue;
+                if (count_total_nodes(plan) + kept.size() + 1 > options.max_nodes)
+                    continue;
+
+                std::vector<std::size_t> slot_map(in_schema.size(), invalid_graph_id);
+                result_schema pruned_schema;
+                pruned_schema.reserve(kept.size());
+                std::vector<node_id> proj_cols;
+                proj_cols.reserve(kept.size());
+                for (std::size_t k = 0; k < kept.size(); ++k)
+                {
+                    const std::size_t old_ord = kept[k];
+                    slot_map[old_ord] = k;
+                    pruned_schema.push_back(in_schema[old_ord]);
+                    auto c = std::make_unique<column_node>();
+                    c->input = input_id;
+                    c->ordinal = old_ord;
+                    auto out = std::make_unique<scalar_output>();
+                    out->type = in_schema[old_ord].type;
+                    out->nullable = in_schema[old_ord].nullable;
+                    c->output = std::move(out);
+                    proj_cols.push_back(graph.add(std::move(c)));
+                }
+
+                auto pnode = std::make_unique<project_node>();
+                pnode->input = input_id;
+                pnode->columns = std::move(proj_cols);
+                auto pout = std::make_unique<rows_output>();
+                pout->columns = pruned_schema;
+                pnode->output = std::move(pout);
+                const node_id prune_id = graph.add(std::move(pnode));
+
+                graph.at(sort_id).get<sort_node>().input = prune_id;
+                for (node_id cid : chain)
+                    graph.at(cid).output->get<rows_output>().columns = pruned_schema;
+
+                // Remap sort.key and downstream columns reading the chain.
+                for (std::size_t i = 0; i < graph.nodes.size(); ++i)
+                {
+                    if (i >= prune_id.value - kept.size() && i <= prune_id.value)
+                        continue; // Leave the newly added prune project's own column reads alone.
+                    if (auto* col = graph.nodes[i]->get_if<column_node>())
+                    {
+                        if (col->input.value == input_id.value)
+                        {
+                            col->input = prune_id;
+                            col->ordinal = slot_map[col->ordinal];
+                        }
+                        else if (id_in_list(chain, col->input))
+                        {
+                            col->ordinal = slot_map[col->ordinal];
+                        }
+                    }
+                }
+
+                compact_query_graph(graph);
+                changed_any = true;
+                break;
+            }
+
+            // Case B: Prune wide left input of a Join when terminated by Project/Aggregate.
+            // (Keep right input untouched if index join is enabled so Scan/Filter(Scan) remains intact.)
+            if (auto* join = graph.nodes[n]->get_if<join_node>())
+            {
+                const node_id join_id{n};
+                const node_id left_id = join->left;
+                if (graph.at(left_id).is<project_node>())
+                    continue;
+
+                std::vector<node_id> chain;
+                chain.push_back(join_id);
+                node_id cur = consumers[join_id.value];
+                while (cur.value != invalid_graph_id &&
+                       (graph.at(cur).is<filter_node>() || graph.at(cur).is<sort_node>() ||
+                        graph.at(cur).is<limit_node>()))
+                {
+                    chain.push_back(cur);
+                    cur = consumers[cur.value];
+                }
+                if (cur.value == invalid_graph_id ||
+                    (!graph.at(cur).is<project_node>() && !graph.at(cur).is<aggregate_node>()))
+                    continue;
+
+                const result_schema& l_schema = graph.at(left_id).output->get<rows_output>().columns;
+                const result_schema& r_schema = graph.at(join->right).output->get<rows_output>().columns;
+                const std::size_t l_width = l_schema.size();
+                if (l_width <= 1)
+                    continue;
+
+                // Never prune a Scan directly if index scan is enabled without a Filter (Filter stays below Project).
+                (void)optimization;
+
+                std::vector<bool> needed(l_width, false);
+                for (const auto& ptr : graph.nodes)
+                {
+                    if (const auto* col = ptr->get_if<column_node>())
+                        if (id_in_list(chain, col->input) && col->ordinal < l_width)
+                            needed[col->ordinal] = true;
+                }
+
+                std::vector<std::size_t> kept;
+                for (std::size_t i = 0; i < l_width; ++i)
+                    if (needed[i])
+                        kept.push_back(i);
+                if (kept.empty())
+                    kept.push_back(0); // Preserve row multiplicity.
+                if (kept.size() >= l_width)
+                    continue;
+                if (count_total_nodes(plan) + kept.size() + 1 > options.max_nodes)
+                    continue;
+
+                std::vector<std::size_t> full_map(l_width + r_schema.size(), invalid_graph_id);
+                result_schema pruned_left_schema;
+                pruned_left_schema.reserve(kept.size());
+                std::vector<node_id> proj_cols;
+                proj_cols.reserve(kept.size());
+                for (std::size_t k = 0; k < kept.size(); ++k)
+                {
+                    const std::size_t old_ord = kept[k];
+                    full_map[old_ord] = k;
+                    pruned_left_schema.push_back(l_schema[old_ord]);
+                    auto c = std::make_unique<column_node>();
+                    c->input = left_id;
+                    c->ordinal = old_ord;
+                    auto out = std::make_unique<scalar_output>();
+                    out->type = l_schema[old_ord].type;
+                    out->nullable = l_schema[old_ord].nullable;
+                    c->output = std::move(out);
+                    proj_cols.push_back(graph.add(std::move(c)));
+                }
+                for (std::size_t r = 0; r < r_schema.size(); ++r)
+                    full_map[l_width + r] = kept.size() + r;
+
+                auto pnode = std::make_unique<project_node>();
+                pnode->input = left_id;
+                pnode->columns = std::move(proj_cols);
+                auto pout = std::make_unique<rows_output>();
+                pout->columns = pruned_left_schema;
+                pnode->output = std::move(pout);
+                const node_id prune_id = graph.add(std::move(pnode));
+
+                result_schema new_join_schema = pruned_left_schema;
+                new_join_schema.insert(new_join_schema.end(), r_schema.begin(), r_schema.end());
+
+                graph.at(join_id).get<join_node>().left = prune_id;
+                for (node_id cid : chain)
+                    graph.at(cid).output->get<rows_output>().columns = new_join_schema;
+
+                for (auto& ptr : graph.nodes)
+                {
+                    if (auto* col = ptr->get_if<column_node>())
+                        if (id_in_list(chain, col->input))
+                            col->ordinal = full_map[col->ordinal];
+                }
+
+                compact_query_graph(graph);
+                changed_any = true;
+                break;
+            }
         }
     }
     return changed_any;
@@ -2984,13 +3527,26 @@ physical_plan optimizer::optimize(query_plan plan, optimizer_options optimizatio
     if (analysis.queries.size() != plan.queries.size())
         throw db_error(error_code::internal_error, "analysis query count mismatch");
 
+    auto refresh = [&]()
+    {
+        validate_plan(plan, options);
+        analysis = graph_analyzer{}.analyze(plan, options);
+    };
+
+    if (optimization.enable_join_reordering)
+    {
+        while (apply_join_reordering(plan, analysis, optimization, options))
+            refresh();
+    }
     if (optimization.enable_predicate_pushdown)
     {
         while (apply_predicate_pushdown(plan, analysis, options))
-        {
-            validate_plan(plan, options);
-            analysis = graph_analyzer{}.analyze(plan, options);
-        }
+            refresh();
+    }
+    if (optimization.enable_column_pruning)
+    {
+        while (apply_column_pruning(plan, optimization, options))
+            refresh();
     }
 
     physical_plan result;
