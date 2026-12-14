@@ -1968,6 +1968,501 @@ std::optional<ranked_index_match> match_index_internal(
     return match_index_from_bounds(scan, index, bounds, has_unsafe_filter, optimization);
 }
 
+std::size_t count_total_nodes(const query_plan& plan) noexcept
+{
+    std::size_t total = 0;
+    for (const auto& q : plan.queries)
+        total += q.nodes.size();
+    return total;
+}
+
+void remap_node_edges(graph_node& node, const std::vector<node_id>& map)
+{
+    const auto remap = [&](node_id& id) { id = map[id.value]; };
+    switch (node.kind())
+    {
+        case node_kind::literal:
+        case node_kind::truth_literal:
+        case node_kind::parameter:
+        case node_kind::scan:
+            break;
+        case node_kind::column:
+            remap(node.get<column_node>().input);
+            break;
+        case node_kind::comparison:
+        {
+            auto& c = node.get<comparison_node>();
+            remap(c.left);
+            remap(c.right);
+            break;
+        }
+        case node_kind::null_check:
+            remap(node.get<null_check_node>().input);
+            break;
+        case node_kind::like:
+            remap(node.get<like_node>().input);
+            break;
+        case node_kind::in_values:
+            remap(node.get<in_values_node>().input);
+            break;
+        case node_kind::logical_and:
+            for (node_id& t : node.get<and_node>().terms)
+                remap(t);
+            break;
+        case node_kind::scalar_subquery:
+            for (node_id& a : node.get<scalar_subquery_node>().call.arguments)
+                remap(a);
+            break;
+        case node_kind::in_subquery:
+        {
+            auto& in = node.get<in_subquery_node>();
+            remap(in.input);
+            for (node_id& a : in.call.arguments)
+                remap(a);
+            break;
+        }
+        case node_kind::join:
+        {
+            auto& j = node.get<join_node>();
+            remap(j.left);
+            remap(j.right);
+            break;
+        }
+        case node_kind::filter:
+        {
+            auto& f = node.get<filter_node>();
+            remap(f.input);
+            remap(f.condition);
+            break;
+        }
+        case node_kind::project:
+        {
+            auto& p = node.get<project_node>();
+            remap(p.input);
+            for (node_id& c : p.columns)
+                remap(c);
+            break;
+        }
+        case node_kind::aggregate:
+        {
+            auto& a = node.get<aggregate_node>();
+            remap(a.input);
+            if (a.group_key)
+                remap(*a.group_key);
+            for (auto& term : a.aggregates)
+                if (term.argument)
+                    remap(*term.argument);
+            for (node_id& dep : a.dependent_columns)
+                remap(dep);
+            break;
+        }
+        case node_kind::sort:
+        {
+            auto& s = node.get<sort_node>();
+            remap(s.input);
+            remap(s.key);
+            break;
+        }
+        case node_kind::limit:
+            remap(node.get<limit_node>().input);
+            break;
+    }
+}
+
+// Keep only nodes reachable from graph.result, assigning dense local node_ids.
+void compact_query_graph(query_graph& graph)
+{
+    const std::size_t n = graph.nodes.size();
+    std::vector<unsigned char> reachable(n, 0);
+    std::vector<std::size_t> stack;
+    stack.push_back(graph.result.value);
+    reachable[graph.result.value] = 1;
+
+    while (!stack.empty())
+    {
+        const std::size_t cur = stack.back();
+        stack.pop_back();
+        for_each_child(*graph.nodes[cur], [&](node_id child) {
+            if (!reachable[child.value])
+            {
+                reachable[child.value] = 1;
+                stack.push_back(child.value);
+            }
+        });
+    }
+
+    std::vector<node_id> map(n);
+    std::vector<std::unique_ptr<graph_node>> compacted;
+    compacted.reserve(n);
+    for (std::size_t i = 0; i < n; ++i)
+    {
+        if (!reachable[i])
+            continue;
+        map[i] = node_id{compacted.size()};
+        compacted.push_back(std::move(graph.nodes[i]));
+    }
+    for (auto& ptr : compacted)
+        remap_node_edges(*ptr, map);
+    graph.result = map[graph.result.value];
+    graph.nodes = std::move(compacted);
+}
+
+std::vector<node_id> find_stream_consumers(const query_graph& graph)
+{
+    std::vector<node_id> consumer(graph.nodes.size());
+    for (std::size_t i = 0; i < graph.nodes.size(); ++i)
+    {
+        const graph_node& node = *graph.nodes[i];
+        if (!node.is_relation())
+            continue;
+        for_each_child(node, [&](node_id child) {
+            if (graph.nodes[child.value]->is_relation())
+                consumer[child.value] = node_id{i};
+        });
+    }
+    return consumer;
+}
+
+std::unique_ptr<node_output> clone_output_descriptor(const node_output& out)
+{
+    if (const auto* s = out.get_if<scalar_output>())
+    {
+        auto copy = std::make_unique<scalar_output>();
+        copy->type = s->type;
+        copy->nullable = s->nullable;
+        return copy;
+    }
+    if (out.is<truth_output>())
+        return std::make_unique<truth_output>();
+    const auto& r = out.get<rows_output>();
+    auto copy = std::make_unique<rows_output>();
+    copy->columns = r.columns;
+    return copy;
+}
+
+void collect_expr_column_ordinals(const query_graph& graph, node_id expr, node_id target_rel,
+                                  std::vector<std::size_t>& ordinals)
+{
+    const graph_node& node = graph.at(expr);
+    if (const auto* col = node.get_if<column_node>())
+    {
+        if (col->input.value == target_rel.value)
+            ordinals.push_back(col->ordinal);
+        return;
+    }
+    if (node.is_relation())
+        return;
+    for_each_child(node, [&](node_id child) {
+        collect_expr_column_ordinals(graph, child, target_rel, ordinals);
+    });
+}
+
+std::size_t count_expr_nodes(const query_graph& graph, node_id expr)
+{
+    const graph_node& node = graph.at(expr);
+    if (node.is_relation())
+        return 0;
+    std::size_t total = 1;
+    for_each_child(node, [&](node_id child) {
+        total += count_expr_nodes(graph, child);
+    });
+    return total;
+}
+
+// Clone a subquery-free expression tree, rebinding column_nodes from old_rel to new_rel.
+node_id clone_rebound_expr(query_graph& graph, node_id expr, node_id old_rel,
+                           node_id new_rel, std::size_t slot_offset)
+{
+    const graph_node& src = graph.at(expr);
+    switch (src.kind())
+    {
+        case node_kind::literal:
+        {
+            auto ptr = std::make_unique<literal_node>();
+            ptr->item = src.get<literal_node>().item;
+            ptr->output = clone_output_descriptor(*src.output);
+            return graph.add(std::move(ptr));
+        }
+        case node_kind::truth_literal:
+        {
+            auto ptr = std::make_unique<truth_literal_node>();
+            ptr->item = src.get<truth_literal_node>().item;
+            ptr->output = clone_output_descriptor(*src.output);
+            return graph.add(std::move(ptr));
+        }
+        case node_kind::parameter:
+        {
+            auto ptr = std::make_unique<parameter_node>();
+            ptr->ordinal = src.get<parameter_node>().ordinal;
+            ptr->output = clone_output_descriptor(*src.output);
+            return graph.add(std::move(ptr));
+        }
+        case node_kind::column:
+        {
+            const auto& col = src.get<column_node>();
+            auto ptr = std::make_unique<column_node>();
+            ptr->input = (col.input.value == old_rel.value) ? new_rel : col.input;
+            ptr->ordinal = (col.input.value == old_rel.value) ? (col.ordinal - slot_offset) : col.ordinal;
+            ptr->output = clone_output_descriptor(*src.output);
+            return graph.add(std::move(ptr));
+        }
+        case node_kind::comparison:
+        {
+            const auto& cmp = src.get<comparison_node>();
+            const node_id l = clone_rebound_expr(graph, cmp.left, old_rel, new_rel, slot_offset);
+            const node_id r = clone_rebound_expr(graph, cmp.right, old_rel, new_rel, slot_offset);
+            auto ptr = std::make_unique<comparison_node>();
+            ptr->left = l;
+            ptr->operation = cmp.operation;
+            ptr->right = r;
+            ptr->output = clone_output_descriptor(*src.output);
+            return graph.add(std::move(ptr));
+        }
+        case node_kind::null_check:
+        {
+            const auto& nc = src.get<null_check_node>();
+            const node_id in = clone_rebound_expr(graph, nc.input, old_rel, new_rel, slot_offset);
+            auto ptr = std::make_unique<null_check_node>();
+            ptr->input = in;
+            ptr->negated = nc.negated;
+            ptr->output = clone_output_descriptor(*src.output);
+            return graph.add(std::move(ptr));
+        }
+        case node_kind::like:
+        {
+            const auto& lk = src.get<like_node>();
+            const node_id in = clone_rebound_expr(graph, lk.input, old_rel, new_rel, slot_offset);
+            auto ptr = std::make_unique<like_node>();
+            ptr->input = in;
+            ptr->pattern = lk.pattern;
+            ptr->output = clone_output_descriptor(*src.output);
+            return graph.add(std::move(ptr));
+        }
+        case node_kind::in_values:
+        {
+            const auto& iv = src.get<in_values_node>();
+            const node_id in = clone_rebound_expr(graph, iv.input, old_rel, new_rel, slot_offset);
+            auto ptr = std::make_unique<in_values_node>();
+            ptr->input = in;
+            ptr->values = iv.values;
+            ptr->output = clone_output_descriptor(*src.output);
+            return graph.add(std::move(ptr));
+        }
+        case node_kind::logical_and:
+        {
+            const auto& conj = src.get<and_node>();
+            std::vector<node_id> cloned;
+            cloned.reserve(conj.terms.size());
+            for (node_id t : conj.terms)
+                cloned.push_back(clone_rebound_expr(graph, t, old_rel, new_rel, slot_offset));
+            auto ptr = std::make_unique<and_node>();
+            ptr->terms = std::move(cloned);
+            ptr->output = clone_output_descriptor(*src.output);
+            return graph.add(std::move(ptr));
+        }
+        default:
+            throw db_error(error_code::internal_error, "cannot clone unsupported expression node");
+    }
+}
+
+node_id make_conjunction(query_graph& graph, std::vector<node_id> terms)
+{
+    if (terms.size() == 1)
+        return terms.front();
+    auto ptr = std::make_unique<and_node>();
+    ptr->terms = std::move(terms);
+    ptr->output = std::make_unique<truth_output>();
+    return graph.add(std::move(ptr));
+}
+
+// Wrap rel_id in a filter_node (or merge into an existing filter_node) with pushed predicates.
+node_id attach_pushed_filter(query_graph& graph, node_id rel_id, std::vector<node_id> pushed)
+{
+    const node_id cond = make_conjunction(graph, std::move(pushed));
+    auto flt = std::make_unique<filter_node>();
+    flt->input = rel_id;
+    flt->condition = cond;
+    flt->output = clone_output_descriptor(*graph.at(rel_id).output);
+    return graph.add(std::move(flt));
+}
+
+// Update a relation consumer's direct stream input from old_rel to new_rel.
+void replace_relation_input(query_graph& graph, node_id consumer_id, node_id old_rel, node_id new_rel)
+{
+    if (consumer_id.value == invalid_graph_id)
+    {
+        if (graph.result.value == old_rel.value)
+            graph.result = new_rel;
+        return;
+    }
+    graph_node& consumer = graph.at(consumer_id);
+    switch (consumer.kind())
+    {
+        case node_kind::join:
+        {
+            auto& j = consumer.get<join_node>();
+            if (j.left.value == old_rel.value) j.left = new_rel;
+            if (j.right.value == old_rel.value) j.right = new_rel;
+            break;
+        }
+        case node_kind::filter:
+            consumer.get<filter_node>().input = new_rel;
+            break;
+        case node_kind::project:
+            consumer.get<project_node>().input = new_rel;
+            break;
+        case node_kind::aggregate:
+            consumer.get<aggregate_node>().input = new_rel;
+            break;
+        case node_kind::sort:
+            consumer.get<sort_node>().input = new_rel;
+            break;
+        case node_kind::limit:
+            consumer.get<limit_node>().input = new_rel;
+            break;
+        default:
+            break;
+    }
+}
+
+void rebind_column_inputs(query_graph& graph, node_id old_rel, node_id new_rel)
+{
+    for (auto& ptr : graph.nodes)
+    {
+        if (auto* col = ptr->get_if<column_node>())
+            if (col->input.value == old_rel.value)
+                col->input = new_rel;
+    }
+}
+
+
+// Pass 2 (G5): Safe predicate pushdown through joins.
+bool apply_predicate_pushdown(query_plan& plan, const plan_analysis& analysis,
+                              const planner_options& options)
+{
+    bool changed_any = false;
+    for (std::size_t q = 0; q < plan.queries.size(); ++q)
+    {
+        query_graph& graph = plan.queries[q];
+        const query_analysis& qfacts = analysis.queries[q];
+        const auto consumers = find_stream_consumers(graph);
+
+        // Scan in reverse so outer Filter(Join) pushes down before inner Joins.
+        for (std::size_t n = graph.nodes.size(); n-- > 0;)
+        {
+            const auto* flt = graph.nodes[n]->get_if<filter_node>();
+            if (!flt)
+                continue;
+            const auto* join = graph.at(flt->input).get_if<join_node>();
+            if (!join)
+                continue;
+
+            const node_id flt_id{n};
+            const node_id join_id = flt->input;
+            const node_id left_id = join->left;
+            const node_id right_id = join->right;
+
+            std::vector<node_id> terms;
+            flatten_and_terms(graph, flt->condition, terms);
+            if (terms.empty())
+                continue;
+
+            // Preserve observable expression errors: skip pushdown if any conjunct may raise.
+            bool any_may_raise = false;
+            for (node_id t : terms)
+                if (qfacts.nodes[t.value].may_raise)
+                    any_may_raise = true;
+            if (any_may_raise)
+                continue;
+
+            const std::size_t left_width = graph.at(left_id).output->get<rows_output>().columns.size();
+
+            std::vector<node_id> push_left;
+            std::vector<node_id> push_right;
+            std::vector<node_id> stay_top;
+
+            for (node_id t : terms)
+            {
+                if (qfacts.nodes[t.value].contains_subquery)
+                {
+                    stay_top.push_back(t);
+                    continue;
+                }
+                std::vector<std::size_t> ords;
+                collect_expr_column_ordinals(graph, t, join_id, ords);
+                if (ords.empty())
+                {
+                    stay_top.push_back(t);
+                    continue;
+                }
+                bool uses_left = false;
+                bool uses_right = false;
+                for (std::size_t o : ords)
+                {
+                    if (o < left_width) uses_left = true;
+                    else uses_right = true;
+                }
+                if (uses_left && !uses_right)
+                    push_left.push_back(t);
+                else if (uses_right && !uses_left)
+                    push_right.push_back(t);
+                else
+                    stay_top.push_back(t);
+            }
+
+            if (push_left.empty() && push_right.empty())
+                continue;
+
+            // Estimate added nodes before mutating to respect options.max_nodes.
+            std::size_t added = 0;
+            for (node_id t : push_left) added += count_expr_nodes(graph, t);
+            for (node_id t : push_right) added += count_expr_nodes(graph, t);
+            if (!push_left.empty()) added += (push_left.size() > 1 ? 2 : 1);
+            if (!push_right.empty()) added += (push_right.size() > 1 ? 2 : 1);
+            if (stay_top.size() > 1) added += 1;
+            if (count_total_nodes(plan) + added > options.max_nodes)
+                continue;
+
+            if (!push_left.empty())
+            {
+                std::vector<node_id> cloned;
+                cloned.reserve(push_left.size());
+                for (node_id t : push_left)
+                    cloned.push_back(clone_rebound_expr(graph, t, join_id, left_id, 0));
+                const node_id new_left = attach_pushed_filter(graph, left_id, std::move(cloned));
+                graph.at(join_id).get<join_node>().left = new_left;
+            }
+            if (!push_right.empty())
+            {
+                std::vector<node_id> cloned;
+                cloned.reserve(push_right.size());
+                for (node_id t : push_right)
+                    cloned.push_back(clone_rebound_expr(graph, t, join_id, right_id, left_width));
+                const node_id new_right = attach_pushed_filter(graph, right_id, std::move(cloned));
+                graph.at(join_id).get<join_node>().right = new_right;
+            }
+
+            if (stay_top.empty())
+            {
+                // All predicates moved below the join; bypass the now-empty Filter.
+                replace_relation_input(graph, consumers[flt_id.value], flt_id, join_id);
+                rebind_column_inputs(graph, flt_id, join_id);
+            }
+            else
+            {
+                const node_id new_cond = make_conjunction(graph, std::move(stay_top));
+                graph.at(flt_id).get<filter_node>().condition = new_cond;
+            }
+
+            compact_query_graph(graph);
+            changed_any = true;
+            break; // Re-validate & re-analyze before next pushdown step.
+        }
+    }
+    return changed_any;
+}
+
+
 } // namespace
 
 namespace db
@@ -2485,9 +2980,18 @@ physical_plan optimizer::optimize(query_plan plan, optimizer_options optimizatio
         throw db_error(error_code::invalid_argument, "invalid optimizer or planner options");
 
     validate_plan(plan, options);
-    const plan_analysis analysis = graph_analyzer{}.analyze(plan, options);
+    plan_analysis analysis = graph_analyzer{}.analyze(plan, options);
     if (analysis.queries.size() != plan.queries.size())
         throw db_error(error_code::internal_error, "analysis query count mismatch");
+
+    if (optimization.enable_predicate_pushdown)
+    {
+        while (apply_predicate_pushdown(plan, analysis, options))
+        {
+            validate_plan(plan, options);
+            analysis = graph_analyzer{}.analyze(plan, options);
+        }
+    }
 
     physical_plan result;
     result.graph = std::move(plan);
