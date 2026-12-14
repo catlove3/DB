@@ -29,7 +29,7 @@ ANTLR 生成代码作为 `db_parser` 的公开依赖，供 AST 转换成员使�
 
 `write_batch` 输出 CSV、固定错误消息和 `@` 结束符；`write_interactive` 输出表格和行数，两者均在输出完成后刷新并检查流状态。FLOAT 固定两位小数，DESC 输出字段及约束声明；查询 spool 在成功结束符之前清理，输出失败不会追加第二个错误块。`unit_formatter` 校验协议、流状态保留、写入/刷新失败，并逐字对照 `examples/mvp.expected`。
 
-规划／优化层已加入[开发任务书](docs/DEVELOPMENT_PLAN.zh-CN.md#query-planning)，引擎目前通过独立工厂组装固定执行流水线。后续再提取正式计划对象，逐步加入安全规则、索引选择、连接优化与成本估算，保留现有绑定及执行器接口。
+规划／优化层已按[计算图方案](docs/DEVELOPMENT_PLAN.zh-CN.md#query-planning)重新设计：`graph_node` 基类统一描述关系、标量、条件和参数化子查询节点，`node_output` 基类统一描述标量、三值逻辑和行流输出，两者均提供类型查询与访问接口。普通成员定义集中在 `planner.cpp`，具体算法的输入输出、实现步骤及验收要求见[planner.cpp 实现指南](docs/PLANNER_IMPLEMENTATION.zh-CN.md)。图容器和逻辑、物理计划校验已实现，`unit_planner` 覆盖节点引用、列布局、行绑定、子查询、环检测、资源限制和物理选择。构图、图分析、优化和图执行尚未接入。引擎仍通过现有工厂组装固定执行流水线，binder 与执行器接口保持原样。
 
 交互输入 `exit` 或读到 EOF 会正常退出。批处理检查可运行：
 

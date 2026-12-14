@@ -51,6 +51,12 @@ target_include_directories(db_catalog PUBLIC "${PROJECT_SOURCE_DIR}/include")
 target_link_libraries(db_catalog PUBLIC db_record PRIVATE nlohmann_json::nlohmann_json)
 idbs_configure_target(db_catalog)
 
+# Computation graph and validation. Execution is connected in a later stage.
+add_library(db_planner STATIC src/planner/planner.cpp)
+target_include_directories(db_planner PUBLIC "${PROJECT_SOURCE_DIR}/include")
+target_link_libraries(db_planner PUBLIC db_catalog)
+idbs_configure_target(db_planner)
+
 include(cmake/Antlr.cmake)
 
 add_library(db_parser STATIC src/parser/parser.cpp)
