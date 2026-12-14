@@ -3005,8 +3005,205 @@ bool apply_column_pruning(query_plan& plan, const optimizer_options& optimizatio
     return changed_any;
 }
 
+// Physical index nested-loop selection for one Join node, constructing rebound outer probe
+// column_nodes only after a safe winning index is confirmed.
+join_choice select_join_choice(query_plan& plan, const plan_analysis& analysis,
+                               std::size_t q, node_id join_id,
+                               const std::vector<node_id>& consumers,
+                               const optimizer_options& optimization,
+                               const planner_options& options)
+{
+    join_choice baseline{join_id, join_algorithm::nested_loop, std::nullopt};
+    if (!optimization.enable_index_join)
+        return baseline;
+
+    query_graph& graph = plan.queries[q];
+    const query_analysis& qfacts = analysis.queries[q];
+    const join_node& join = graph.at(join_id).get<join_node>();
+
+    // Right input must resolve to a fixed Scan or Filter(Scan).
+    node_id inner_scan_id = join.right;
+    node_id inner_filter_id;
+    if (const auto* inner_flt = graph.at(inner_scan_id).get_if<filter_node>())
+    {
+        inner_filter_id = inner_scan_id;
+        inner_scan_id = inner_flt->input;
+    }
+    const auto* inner_scan = graph.at(inner_scan_id).get_if<scan_node>();
+    if (!inner_scan || inner_scan->table.schema.indexes.empty())
+        return baseline;
+
+    // Require a Filter directly on top of this Join providing join conditions.
+    const node_id join_filter_id = consumers[join_id.value];
+    if (join_filter_id.value == invalid_graph_id || !graph.at(join_filter_id).is<filter_node>())
+        return baseline;
+
+    std::vector<node_id> join_conjuncts;
+    flatten_and_terms(graph, graph.at(join_filter_id).get<filter_node>().condition, join_conjuncts);
+    for (node_id t : join_conjuncts)
+        if (qfacts.nodes[t.value].may_raise)
+            return baseline;
+
+    std::vector<node_id> inner_conjuncts;
+    if (inner_filter_id.value != invalid_graph_id)
+    {
+        flatten_and_terms(graph, graph.at(inner_filter_id).get<filter_node>().condition, inner_conjuncts);
+        for (node_id t : inner_conjuncts)
+            if (qfacts.nodes[t.value].may_raise)
+                return baseline;
+    }
+
+    const result_schema& left_schema = graph.at(join.left).output->get<rows_output>().columns;
+    const std::size_t left_width = left_schema.size();
+
+    // Represent candidate probe operands before creating any rebound graph nodes.
+    struct pending_bound
+    {
+        std::size_t inner_ordinal = 0;
+        comparison_operator op = comparison_operator::equal;
+        bool is_outer_col = false;
+        std::size_t outer_ordinal = 0;
+        node_id existing_operand; // Used when !is_outer_col (literal/parameter).
+    };
+
+    std::vector<pending_bound> pending;
+    const std::vector<node_id> no_rows;
+
+    // 1. Extract cross-side join bounds from join_filter (inner col vs outer col or constant/param).
+    for (node_id term : join_conjuncts)
+    {
+        const auto* cmp = graph.at(term).get_if<comparison_node>();
+        if (!cmp || !is_index_bound_op(cmp->operation))
+            continue;
+        const auto* lcol = graph.at(cmp->left).get_if<column_node>();
+        const auto* rcol = graph.at(cmp->right).get_if<column_node>();
+
+        auto try_side = [&](const column_node* target_col, node_id other_id, comparison_operator op)
+        {
+            if (!target_col || target_col->input.value != join_id.value || target_col->ordinal < left_width)
+                return;
+            const std::size_t inner_ord = target_col->ordinal - left_width;
+            if (const auto* ocol = graph.at(other_id).get_if<column_node>())
+            {
+                if (ocol->input.value == join_id.value && ocol->ordinal < left_width &&
+                    left_schema[ocol->ordinal].type == data_type::INT)
+                    pending.push_back({inner_ord, op, true, ocol->ordinal, {}});
+            }
+            else if (operand_is_safe_int(graph, qfacts, other_id, join_id, no_rows))
+            {
+                pending.push_back({inner_ord, op, false, 0, other_id});
+            }
+        };
+
+        try_side(lcol, cmp->right, cmp->operation);
+        try_side(rcol, cmp->left, flip_comparison(cmp->operation));
+    }
+
+    // 2. Also include safe constant/parameter bounds from inner_filter directly on inner_scan.
+    for (node_id term : inner_conjuncts)
+    {
+        const auto* cmp = graph.at(term).get_if<comparison_node>();
+        if (!cmp || !is_index_bound_op(cmp->operation))
+            continue;
+        const auto* lcol = graph.at(cmp->left).get_if<column_node>();
+        const auto* rcol = graph.at(cmp->right).get_if<column_node>();
+        if (lcol && lcol->input.value == inner_scan_id.value &&
+            operand_is_safe_int(graph, qfacts, cmp->right, inner_scan_id, no_rows))
+            pending.push_back({lcol->ordinal, cmp->operation, false, 0, cmp->right});
+        else if (rcol && rcol->input.value == inner_scan_id.value &&
+                 operand_is_safe_int(graph, qfacts, cmp->left, inner_scan_id, no_rows))
+            pending.push_back({rcol->ordinal, flip_comparison(cmp->operation), false, 0, cmp->left});
+    }
+
+    if (pending.empty())
+        return baseline;
+
+    // Encode pending index into raw_key_bound.operand temporarily to reuse match_index_from_bounds.
+    std::vector<raw_key_bound> raw_bounds;
+    raw_bounds.reserve(pending.size());
+    for (std::size_t i = 0; i < pending.size(); ++i)
+        raw_bounds.push_back({pending[i].inner_ordinal, pending[i].op, node_id{i}});
+
+    std::optional<ranked_index_match> best;
+    for (const index_schema& idx : inner_scan->table.schema.indexes)
+    {
+        auto matched = match_index_from_bounds(*inner_scan, idx, raw_bounds, false, optimization);
+        if (!matched)
+            continue;
+        // Must use at least one outer-row probe condition to justify index_nested_loop.
+        bool uses_outer = false;
+        for (const auto& c : matched->access.conditions)
+            if (pending[c.operand.value].is_outer_col)
+                uses_outer = true;
+        if (!uses_outer)
+            continue;
+        if (!best || is_better_index_match(*matched, *best))
+            best = std::move(matched);
+    }
+
+    if (!best)
+        return baseline;
+
+    // Count how many new outer-row probe column_nodes we need; verify max_nodes budget first.
+    std::vector<std::size_t> unique_outer_ords;
+    for (const auto& c : best->access.conditions)
+    {
+        const auto& p = pending[c.operand.value];
+        if (p.is_outer_col &&
+            std::find(unique_outer_ords.begin(), unique_outer_ords.end(), p.outer_ordinal) == unique_outer_ords.end())
+            unique_outer_ords.push_back(p.outer_ordinal);
+    }
+    if (count_total_nodes(plan) + unique_outer_ords.size() > options.max_nodes)
+        return baseline;
+
+    // Append rebound outer-row probe column_nodes (input = join.left) and rewrite operand IDs.
+    std::vector<std::pair<std::size_t, node_id>> probe_nodes;
+    probe_nodes.reserve(unique_outer_ords.size());
+    for (std::size_t ord : unique_outer_ords)
+    {
+        auto col = std::make_unique<column_node>();
+        col->input = join.left;
+        col->ordinal = ord;
+        auto out = std::make_unique<scalar_output>();
+        out->type = left_schema[ord].type;
+        out->nullable = left_schema[ord].nullable;
+        col->output = std::move(out);
+        probe_nodes.push_back({ord, graph.add(std::move(col))});
+    }
+
+    for (auto& c : best->access.conditions)
+    {
+        const auto& p = pending[c.operand.value];
+        if (p.is_outer_col)
+        {
+            const auto it = std::find_if(probe_nodes.begin(), probe_nodes.end(),
+                [&](const auto& item) { return item.first == p.outer_ordinal; });
+            c.operand = it->second;
+        }
+        else
+        {
+            c.operand = p.existing_operand;
+        }
+    }
+
+    return join_choice{join_id, join_algorithm::index_nested_loop, std::move(best->access)};
+}
+
+
+
+
+
+
+
+
+
+
+
+
 
 } // namespace
+
+
 
 namespace db
 {
@@ -3380,7 +3577,6 @@ node_id query_graph::add(std::unique_ptr<graph_node> node)
 
 
 
-
 void validate_plan(const query_plan& plan, planner_options options)
 {
     plan_validator{plan, options, options.memory_limit_bytes}.validate();
@@ -3442,6 +3638,12 @@ query_plan planner::build(bound_select query, planner_options options) const
 }
 
 
+
+
+
+
+
+
 /*
     CLASS : GRAPH ANALYZER                                   [G2]
     docs:
@@ -3482,7 +3684,6 @@ plan_analysis graph_analyzer::analyze(const query_plan& plan, planner_options op
     return plan_analyzer{plan, options}.analyze();
 }
 
-
 /*
     CLASS : OPTIMIZER                                        [G3 / G5]
     docs:
@@ -3515,7 +3716,6 @@ plan_analysis graph_analyzer::analyze(const query_plan& plan, planner_options op
         Verify each enabled rule against the baseline's results and expression errors.
 */
 
-
 physical_plan optimizer::optimize(query_plan plan, optimizer_options optimization,
                                   planner_options options) const
 {
@@ -3533,6 +3733,7 @@ physical_plan optimizer::optimize(query_plan plan, optimizer_options optimizatio
         analysis = graph_analyzer{}.analyze(plan, options);
     };
 
+    // Apply enabled logical graph rewrites; validate and re-analyze after every commit.
     if (optimization.enable_join_reordering)
     {
         while (apply_join_reordering(plan, analysis, optimization, options))
@@ -3553,16 +3754,57 @@ physical_plan optimizer::optimize(query_plan plan, optimizer_options optimizatio
     result.graph = std::move(plan);
     result.queries.resize(result.graph.queries.size());
 
+    // First choose Join implementations (index_nested_loop may append outer-row probe nodes).
+    bool added_probe_nodes = false;
     for (std::size_t q = 0; q < result.graph.queries.size(); ++q)
     {
-        const auto& nodes = result.graph.queries[q].nodes;
+        const auto consumers = find_stream_consumers(result.graph.queries[q]);
+        const std::size_t before = result.graph.queries[q].nodes.size();
         auto& impl = result.queries[q];
-        for (std::size_t n = 0; n < nodes.size(); ++n)
+        for (std::size_t n = 0; n < before; ++n)
         {
-            if (nodes[n]->is<scan_node>())
-                impl.scans.push_back({node_id{n}, sequential_access{}});
-            else if (nodes[n]->is<join_node>())
-                impl.joins.push_back({node_id{n}, join_algorithm::nested_loop, std::nullopt});
+            if (result.graph.queries[q].nodes[n]->is<join_node>())
+            {
+                impl.joins.push_back(select_join_choice(
+                    result.graph, analysis, q, node_id{n}, consumers, optimization, options));
+            }
+        }
+        if (result.graph.queries[q].nodes.size() != before)
+            added_probe_nodes = true;
+    }
+
+    if (added_probe_nodes)
+    {
+        validate_plan(result.graph, options);
+        analysis = graph_analyzer{}.analyze(result.graph, options);
+    }
+
+    // Choose Scan access paths using access_path_selector.
+    access_path_selector selector;
+    for (std::size_t q = 0; q < result.graph.queries.size(); ++q)
+    {
+        const auto& graph = result.graph.queries[q];
+        const auto consumers = find_stream_consumers(graph);
+        auto& impl = result.queries[q];
+        for (std::size_t n = 0; n < graph.nodes.size(); ++n)
+        {
+            if (!graph.nodes[n]->is<scan_node>())
+                continue;
+            const node_id scan_id{n};
+            table_access chosen = sequential_access{};
+            if (optimization.enable_index_scan)
+            {
+                const node_id consumer = consumers[n];
+                if (consumer.value != invalid_graph_id && graph.at(consumer).is<filter_node>())
+                {
+                    access_context ctx;
+                    ctx.query = query_id{q};
+                    ctx.scan = scan_id;
+                    ctx.filter = consumer;
+                    chosen = selector.choose_scan(result.graph, analysis, ctx, optimization, options);
+                }
+            }
+            impl.scans.push_back({scan_id, std::move(chosen)});
         }
     }
 
