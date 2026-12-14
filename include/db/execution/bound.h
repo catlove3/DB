@@ -41,6 +41,13 @@ struct bound_column
     std::size_t source_index = 0;
     // 0 is the current query; positive values address enclosing query scopes.
     std::size_t scope_depth = 0;
+
+    // Compare column identity; type and nullability are validated separately.
+    bool operator==(const bound_column& other) const noexcept
+    {
+        return scope_depth == other.scope_depth && table == other.table &&
+               source_index == other.source_index && ordinal == other.ordinal;
+    }
 };
 
 enum class comparison_operator
