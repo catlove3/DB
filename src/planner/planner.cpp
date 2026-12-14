@@ -1,7 +1,688 @@
 #include <db/planner/planner.h>
 #include <db/common/error.h>
+#include <algorithm>
+#include <cmath>
 #include <string>
 #include <utility>
+#include <vector>
+
+namespace
+{
+
+using namespace db;
+
+bool legal_option(const planner_options& options)
+{
+    return options.max_depth > 0 && options.max_nodes > 0 &&
+           options.max_queries > 0 && options.memory_limit_bytes > 0;
+}
+
+// Visit each local edge in order, including repeated IDs and row bindings.
+// A subquery's target is a query_id, so only its caller-side expressions belong here.
+template<class F>
+void for_each_child(const graph_node& node, F&& func)
+{
+    const auto visit_all = [&](const std::vector<node_id>& ids)
+    {
+        for (const auto& id : ids)
+            func(id);
+    };
+
+    switch (node.kind())
+    {
+        case node_kind::literal:
+        case node_kind::truth_literal:
+        case node_kind::parameter:
+        case node_kind::scan:
+            break;
+        case node_kind::column:
+            func(node.get<column_node>().input);
+            break;
+        case node_kind::comparison:
+        {
+            const auto& comparison = node.get<comparison_node>();
+            func(comparison.left);
+            func(comparison.right);
+            break;
+        }
+        case node_kind::null_check:
+            func(node.get<null_check_node>().input);
+            break;
+        case node_kind::like:
+            func(node.get<like_node>().input);
+            break;
+        case node_kind::in_values:
+            func(node.get<in_values_node>().input);
+            break;
+        case node_kind::logical_and:
+            visit_all(node.get<and_node>().terms);
+            break;
+        case node_kind::scalar_subquery:
+            visit_all(node.get<scalar_subquery_node>().call.arguments);
+            break;
+        case node_kind::in_subquery:
+        {
+            const auto& subquery = node.get<in_subquery_node>();
+            func(subquery.input);
+            visit_all(subquery.call.arguments);
+            break;
+        }
+        case node_kind::join:
+        {
+            const auto& join = node.get<join_node>();
+            func(join.left);
+            func(join.right);
+            break;
+        }
+        case node_kind::filter:
+        {
+            const auto& filter = node.get<filter_node>();
+            func(filter.input);
+            func(filter.condition);
+            break;
+        }
+        case node_kind::project:
+        {
+            const auto& project = node.get<project_node>();
+            func(project.input);
+            visit_all(project.columns);
+            break;
+        }
+        case node_kind::aggregate:
+        {
+            const auto& aggregate = node.get<aggregate_node>();
+            func(aggregate.input);
+            if (aggregate.group_key)
+                func(*aggregate.group_key);
+            for (const auto& term : aggregate.aggregates)
+                if (term.argument)
+                    func(*term.argument);
+            visit_all(aggregate.dependent_columns);
+            break;
+        }
+        case node_kind::sort:
+        {
+            const auto& sort = node.get<sort_node>();
+            func(sort.input);
+            func(sort.key);
+            break;
+        }
+        case node_kind::limit:
+            func(node.get<limit_node>().input);
+            break;
+    }
+}
+
+bool valid_type(data_type type)
+{
+    return type == data_type::INT || type == data_type::FLOAT || type == data_type::VARCHAR;
+}
+
+bool matches(const value& item, data_type type, bool nullable)
+{
+    if (std::holds_alternative<std::monostate>(item))
+        return nullable;
+    if (const auto* number = std::get_if<double>(&item))
+        return type == data_type::FLOAT && std::isfinite(*number);
+    return (type == data_type::INT && std::holds_alternative<std::int32_t>(item)) ||
+           (type == data_type::VARCHAR && std::holds_alternative<std::string>(item));
+}
+
+bool valid_comparison(comparison_operator op)
+{
+    return op >= comparison_operator::equal && op <= comparison_operator::greater_equal;
+}
+
+template<class A, class B>
+bool same_type(const A& lhs, const B& rhs)
+{
+    return lhs.type == rhs.type && lhs.nullable == rhs.nullable;
+}
+
+bool nullable(const table_schema& table, const column_schema& column)
+{
+    if (table.primary_key)
+    {
+        const auto& key = table.primary_key->columns;
+        if (std::find(key.begin(), key.end(), column.id) != key.end())
+            return false;
+    }
+    return column.declared_nullable;
+}
+
+
+
+// Validation reads the owned snapshots only. Keep the same IDs in diagnostics
+// even for disconnected nodes and for references to a different query.
+struct plan_validator
+{
+    const query_plan& plan;
+    const planner_options& options;
+    std::size_t remaining;
+    std::size_t query = invalid_graph_id;
+    std::size_t node = invalid_graph_id;
+
+    void require(bool condition, const char* reason)const
+    {
+        if (!condition)
+            fail(reason);
+    }
+
+    [[noreturn]] void fail(const char* reason, error_code code = error_code::internal_error) const
+    {
+        std::string message = "validate_plan";
+        if (query != invalid_graph_id)
+            message += " query " + std::to_string(query);
+        if (node != invalid_graph_id)
+            message += " node " + std::to_string(node);
+        throw db_error(code, message + ": " + reason);
+    }
+    // Charge owned storage and the peak scratch space before allocating it.
+    // Vector slots include spare capacity. Text is counted in content bytes.
+    void charge(std::size_t count, std::size_t width = 1)
+    {
+        if (count > remaining / width)
+            fail("memory budget exceeded", error_code::resource_limit);
+        remaining -= count * width;
+    }
+
+    template<class T>
+    void account(const std::vector<T>& items)
+    {
+        charge(items.capacity(), sizeof(T));
+    }
+
+    void account(const value& item)
+    {
+        if (const auto* text = std::get_if<std::string>(&item))
+            charge(text->size());
+    }
+
+    void account(const index_schema& index)
+    {
+        charge(index.name.size());
+        charge(index.file_path.native().size(), sizeof(std::filesystem::path::value_type));
+        account(index.columns);
+    }
+
+    void account(const table_schema& table)
+    {
+        charge(table.name.size());
+        charge(table.heap_path.native().size(), sizeof(std::filesystem::path::value_type));
+        account(table.columns);
+        for (const auto& column : table.columns)
+        {
+            charge(column.name.size());
+            account(column.default_value);
+        }
+        account(table.indexes);
+        for (const auto& index : table.indexes)
+            account(index);
+        if (table.primary_key)
+        {
+            charge(table.primary_key->name.size());
+            account(table.primary_key->columns);
+        }
+        account(table.foreign_keys);
+        for (const auto& key : table.foreign_keys)
+        {
+            charge(key.name.size());
+            account(key.child_columns);
+            account(key.parent_columns);
+        }
+    }
+
+    // Check every descriptor before examining edges, including forward references
+    // and the result descriptors of queries that appear later in the arena.
+    void check_outputs(const query_graph& graph)
+    {
+        account(graph.parameters);
+        for (const auto& parameter : graph.parameters)
+        {
+            charge(parameter.label.size());
+            require(valid_type(parameter.output.type), "invalid parameter type");
+        }
+        account(graph.nodes);
+        for (node = 0; node < graph.nodes.size(); ++node)
+        {
+            const auto& ptr = graph.nodes[node];
+            require(ptr != nullptr, "empty node slot");
+            require(ptr->output != nullptr, "missing output");
+            if (ptr->is_scalar())
+            {
+                const auto* out = ptr->output->get_if<scalar_output>();
+                require(out && valid_type(out->type), "expected a typed scalar output");
+                charge(sizeof(scalar_output));
+            }
+            else if (ptr->is_predicate())
+            {
+                require(ptr->output->is<truth_output>(), "expected a truth output");
+                charge(sizeof(truth_output));
+            }
+            else
+            {
+                const auto* out = ptr->output->get_if<rows_output>();
+                require(ptr->is_relation() && out, "unknown node kind or invalid row output");
+                charge(sizeof(rows_output));
+                account(out->columns);
+                for (const auto& column : out->columns)
+                {
+                    require(valid_type(column.type), "invalid output column type");
+                    charge(column.label.size());
+                }
+            }
+        }
+        node = graph.result.value;
+        require(node < graph.nodes.size() && graph.nodes[node]->is_relation(),
+                "result must refer to a row stream");
+        node = invalid_graph_id;
+    }
+
+    const query_graph& graph() const { return plan.queries[query]; }
+
+    const graph_node& input(node_id id) const
+    {
+        require(id.value < graph().nodes.size(), "local node ID out of range");
+        return *graph().nodes[id.value];
+    }
+
+    const scalar_output& scalar(node_id id) const
+    {
+        const auto* out = input(id).output->get_if<scalar_output>();
+        require(out != nullptr, "expected a scalar input");
+        return *out;
+    }
+
+    const result_schema& rows(node_id id) const
+    {
+        const auto* out = input(id).output->get_if<rows_output>();
+        require(out != nullptr, "expected a row stream input");
+        return out->columns;
+    }
+
+    template<class T>
+    const T& checked(const graph_node& current)
+    {
+        const auto* concrete = current.get_if<T>();
+        require(concrete != nullptr, "node class disagrees with kind");
+        charge(sizeof(T));
+        return *concrete;
+    }
+
+    const result_column& check_call(const subquery_call& call)
+    {
+        account(call.arguments);
+        require(call.query.value < plan.queries.size(), "invalid subquery target");
+        const auto& callee = plan.queries[call.query.value];
+        require(call.arguments.size() == callee.parameters.size(), "wrong subquery argument count");
+        for (std::size_t i = 0; i < call.arguments.size(); ++i)
+            require(same_type(scalar(call.arguments[i]), callee.parameters[i].output),
+                    "subquery argument type or nullability mismatch");
+        const auto& columns = callee.at(callee.result).output->get<rows_output>().columns;
+        require(columns.size() == 1, "subquery must return a single column");
+        return columns.front();
+    }
+
+    void check_scan(const scan_node& scan, const result_schema& out)
+    {
+        const auto& table = scan.table.schema;
+        account(table);
+        require(scan.table.database != invalid_database_id && scan.table.database != 0 &&
+                table.id != invalid_table_id && table.id != 0, "invalid scan table identity");
+        require(!table.columns.empty() && table.columns.size() == out.size(), "wrong scan width");
+        for (std::size_t i = 0; i < out.size(); ++i)
+        {
+            const auto& column = table.columns[i];
+            require(column.ordinal == i && column.name == out[i].label &&
+                    column.type == out[i].type && nullable(table, column) == out[i].nullable,
+                    "scan schema differs from table snapshot");
+        }
+    }
+
+    void check_layout(const result_schema& out, const result_schema& first,
+                      const result_schema* second = nullptr) const
+    {
+        std::size_t pos = 0;
+        const auto append = [&](const result_schema& columns)
+        {
+            for (const auto& column : columns)
+            {
+                require(pos < out.size() && same_type(out[pos], column) &&
+                        out[pos].label == column.label, "row layout mismatch");
+                ++pos;
+            }
+        };
+        append(first);
+        if (second)
+            append(*second);
+        require(pos == out.size(), "unexpected output columns");
+    }
+
+    void check_aggregate(const aggregate_node& agg, const result_schema& out)
+    {
+        rows(agg.input);
+        account(agg.aggregates);
+        account(agg.dependent_columns);
+        std::size_t pos = 0;
+        const auto append = [&](node_id id)
+        {
+            require(pos < out.size() && same_type(out[pos], scalar(id)), "aggregate column mismatch");
+            ++pos;
+        };
+        if (agg.group_key)
+            append(*agg.group_key);
+        for (const auto& term : agg.aggregates)
+        {
+            const auto fn = term.function;
+            require(fn >= aggregate_function::count && fn <= aggregate_function::sum,
+                    "invalid aggregate function");
+            require(term.argument || fn == aggregate_function::count, "missing aggregate argument");
+            const auto type = term.argument ? scalar(*term.argument).type : data_type::INT;
+            if (fn == aggregate_function::average || fn == aggregate_function::sum)
+                require(type != data_type::VARCHAR, "aggregate requires a numeric argument");
+            const auto result = fn == aggregate_function::count ? data_type::INT :
+                                fn == aggregate_function::average ? data_type::FLOAT : type;
+            require(pos < out.size() && out[pos].type == result &&
+                    out[pos].nullable == (fn != aggregate_function::count),
+                    "aggregate result type or nullability mismatch");
+            ++pos;
+        }
+        for (auto id : agg.dependent_columns)
+            append(id);
+        require(pos == out.size(), "wrong aggregate width");
+    }
+
+    void check_node(const graph_node& current)
+    {
+        const node_id self{node};
+        switch (current.kind())
+        {
+            case node_kind::literal:
+            {
+                const auto& item = checked<literal_node>(current).item;
+                account(item);
+                const auto& out = scalar(self);
+                require(matches(item, out.type, out.nullable), "literal type mismatch");
+                break;
+            }
+            case node_kind::truth_literal:
+            {
+                const auto item = checked<truth_literal_node>(current).item;
+                require(item == truth_value::false_value || item == truth_value::true_value ||
+                        item == truth_value::unknown, "invalid truth literal");
+                break;
+            }
+            case node_kind::column:
+            {
+                const auto& column = checked<column_node>(current);
+                const auto& columns = rows(column.input);
+                require(column.ordinal < columns.size(), "column ordinal out of range");
+                require(same_type(scalar(self), columns[column.ordinal]), "column type mismatch");
+                break;
+            }
+            case node_kind::parameter:
+            {
+                const auto slot = checked<parameter_node>(current).ordinal;
+                require(slot < graph().parameters.size(), "parameter slot out of range");
+                require(same_type(scalar(self), graph().parameters[slot].output),
+                        "parameter type mismatch");
+                break;
+            }
+            case node_kind::comparison:
+            {
+                const auto& cmp = checked<comparison_node>(current);
+                require(valid_comparison(cmp.operation), "invalid comparison operator");
+                require(scalar(cmp.left).type == scalar(cmp.right).type, "incompatible comparison");
+                break;
+            }
+            case node_kind::null_check:
+                scalar(checked<null_check_node>(current).input);
+                break;
+            case node_kind::like:
+            {
+                const auto& like = checked<like_node>(current);
+                charge(like.pattern.size());
+                require(scalar(like.input).type == data_type::VARCHAR, "LIKE requires VARCHAR");
+                break;
+            }
+            case node_kind::in_values:
+            {
+                const auto& in = checked<in_values_node>(current);
+                account(in.values);
+                const auto type = scalar(in.input).type;
+                for (const auto& item : in.values)
+                {
+                    account(item);
+                    require(matches(item, type, true), "incompatible IN value");
+                }
+                break;
+            }
+            case node_kind::logical_and:
+            {
+                const auto& terms = checked<and_node>(current).terms;
+                account(terms);
+                for (auto term : terms)
+                    require(input(term).is_predicate(), "AND requires predicates");
+                break;
+            }
+            case node_kind::scalar_subquery:
+            {
+                const auto& column = check_call(checked<scalar_subquery_node>(current).call);
+                // Even a non-null column yields NULL when the subquery returns no rows.
+                require(scalar(self).type == column.type && scalar(self).nullable,
+                        "invalid scalar subquery output");
+                break;
+            }
+            case node_kind::in_subquery:
+            {
+                const auto& in = checked<in_subquery_node>(current);
+                require(scalar(in.input).type == check_call(in.call).type, "incompatible IN subquery");
+                break;
+            }
+            case node_kind::scan:
+                check_scan(checked<scan_node>(current), rows(self));
+                break;
+            case node_kind::join:
+            {
+                const auto& join = checked<join_node>(current);
+                check_layout(rows(self), rows(join.left), &rows(join.right));
+                break;
+            }
+            case node_kind::filter:
+            {
+                const auto& filter = checked<filter_node>(current);
+                check_layout(rows(self), rows(filter.input));
+                require(input(filter.condition).is_predicate(), "filter requires a predicate");
+                break;
+            }
+            case node_kind::project:
+            {
+                const auto& project = checked<project_node>(current);
+                rows(project.input);
+                account(project.columns);
+                const auto& out = rows(self);
+                require(out.size() == project.columns.size(), "wrong projection width");
+                for (std::size_t i = 0; i < out.size(); ++i)
+                    require(same_type(out[i], scalar(project.columns[i])), "projection type mismatch");
+                break;
+            }
+            case node_kind::aggregate:
+                check_aggregate(checked<aggregate_node>(current), rows(self));
+                break;
+            case node_kind::sort:
+            {
+                const auto& sort = checked<sort_node>(current);
+                check_layout(rows(self), rows(sort.input));
+                scalar(sort.key);
+                require(sort.direction == sort_direction::ascending ||
+                        sort.direction == sort_direction::descending, "invalid sort direction");
+                break;
+            }
+            case node_kind::limit:
+                check_layout(rows(self), rows(checked<limit_node>(current).input));
+                break;
+        }
+    }
+
+    // Reuse Kahn's level traversal for the two independent ID spaces. Edges
+    // point from users to inputs, so reverse order visits dependencies first.
+    template<class Edges>
+    std::vector<std::size_t> topological_order(std::size_t count, Edges edges, bool calls)
+    {
+        std::vector<std::size_t> degree(count, 0);
+        std::vector<std::size_t> order;
+        order.reserve(count);
+        for (std::size_t i = 0; i < count; ++i)
+            edges(i, [&](std::size_t child) {
+                require(child < count, "dependency ID out of range");
+                ++degree[child];
+            });
+        for (std::size_t i = 0; i < count; ++i)
+            if (degree[i] == 0)
+                order.push_back(i);
+
+        std::size_t depth = 0;
+        std::size_t head = 0;
+        while (head < order.size())
+        {
+            if (++depth > options.max_depth)
+            {
+                if (calls)
+                    query = order[head];
+                else
+                    node = order[head];
+                fail(calls ? "query call depth exceeded" : "node depth exceeded",
+                     error_code::resource_limit);
+            }
+            const auto end = order.size();
+            while (head < end)
+                edges(order[head++], [&](std::size_t child) {
+                    if (--degree[child] == 0)
+                        order.push_back(child);
+                });
+        }
+        if (order.size() != count)
+        {
+            // A remaining edge identifies both the query and the offending node.
+            for (std::size_t i = 0; i < count; ++i)
+                if (degree[i])
+                    edges(i, [&](std::size_t child) {
+                        if (degree[child])
+                            fail(calls ? "query call cycle" : "node dependency cycle");
+                    });
+        }
+        return order;
+    }
+
+    struct binding
+    {
+        node_id row;
+        bool consumed = false;
+    };
+
+    void check_graph()
+    {
+        const auto& local = graph();
+        const auto order = topological_order(local.nodes.size(), [&](std::size_t i, auto visit) {
+            node = i;
+            for_each_child(*local.nodes[i], [&](node_id child) { visit(child.value); });
+        }, false);
+
+        // An expression may depend on one current row, parameters, or neither.
+        // Merge that row through shared expressions once, stopping at relations.
+        std::vector<binding> state(local.nodes.size());
+        for (auto it = order.rbegin(); it != order.rend(); ++it)
+        {
+            node = *it;
+            const auto& current = *local.nodes[node];
+            auto& row = state[node].row;
+            for_each_child(current, [&](node_id id) {
+                auto& child = state[id.value];
+                const bool stream = local.nodes[id.value]->is_relation();
+                if (stream && current.is_relation())
+                {
+                    require(!child.consumed, "row stream has multiple consumers");
+                    child.consumed = true;
+                    if (current.kind() == node_kind::join)
+                        return;
+                }
+                const auto source = stream ? id : child.row;
+                if (source.value == invalid_graph_id)
+                    return;
+                require(row.value == invalid_graph_id || row.value == source.value,
+                        "expression reads a different current row");
+                row = source;
+            });
+        }
+        node = invalid_graph_id;
+    }
+
+    void check_calls()
+    {
+        topological_order(plan.queries.size(), [&](std::size_t i, auto visit) {
+            query = i;
+            const auto& nodes = graph().nodes;
+            for (node = 0; node < nodes.size(); ++node)
+            {
+                if (const auto* sub = nodes[node]->get_if<scalar_subquery_node>())
+                    visit(sub->call.query.value);
+                else if (const auto* in = nodes[node]->get_if<in_subquery_node>())
+                    visit(in->call.query.value);
+            }
+            node = invalid_graph_id;
+        }, true);
+        query = invalid_graph_id;
+    }
+
+    void validate()
+    {
+        if (!legal_option(options))
+            fail("invalid planner options", error_code::invalid_argument);
+        if (plan.queries.size() > options.max_queries)
+            fail("query count exceeded", error_code::resource_limit);
+        query = plan.root.value;
+        require(query < plan.queries.size(), "invalid root query");
+        require(graph().parameters.empty(), "root query requires parameters");
+
+        charge(sizeof(query_plan));
+        charge(192); // Bounded diagnostic with two decimal IDs and a static reason.
+        account(plan.queries);
+        std::size_t nodes_left = options.max_nodes;
+        for (query = 0; query < plan.queries.size(); ++query)
+        {
+            const auto count = graph().nodes.size();
+            if (count > nodes_left)
+                fail("total node count exceeded", error_code::resource_limit);
+            nodes_left -= count;
+            check_outputs(graph());
+        }
+        for (query = 0; query < plan.queries.size(); ++query)
+        {
+            const auto& nodes = graph().nodes;
+            for (node = 0; node < nodes.size(); ++node)
+                check_node(*nodes[node]);
+            node = invalid_graph_id;
+        }
+
+        // All owned snapshots coexist with the traversal scratch space.
+        query = invalid_graph_id;
+
+        // Traversals run one at a time. The order vector survives the degree
+        // array, which is released before allocating the current-row bindings.
+        const auto available = remaining;
+        for (query = 0; query < plan.queries.size(); ++query)
+        {
+            charge(graph().nodes.size(), sizeof(std::size_t) +
+                   std::max(sizeof(binding), sizeof(std::size_t)));
+            check_graph();
+            remaining = available;
+        }
+        query = invalid_graph_id;
+        charge(plan.queries.size(), 2 * sizeof(std::size_t));
+        check_calls();
+    }
+};
+} // namespace
 
 namespace db
 {
@@ -375,6 +1056,11 @@ node_id query_graph::add(std::unique_ptr<graph_node> node)
 
 
 
+
+void validate_plan(const query_plan& plan, planner_options options)
+{
+    plan_validator{plan, options, options.memory_limit_bytes}.validate();
+}
 
 /*
     CLASS : PLANNER                                          [G1]
