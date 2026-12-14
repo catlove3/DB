@@ -470,6 +470,324 @@ void physical_choices()
     impl.inner_access.reset();
     validate_plan(plan);
 }
+
+bound_table make_bound_table(table_id id, std::string name, bool pk_id = true)
+{
+    bound_table tbl;
+    tbl.database = 1;
+    tbl.schema.id = id;
+    tbl.schema.name = std::move(name);
+    auto add_col = [&](column_id cid, std::size_t ord, std::string cname, data_type type, bool decl_null)
+    {
+        auto& col = tbl.schema.columns.emplace_back();
+        col.id = cid;
+        col.ordinal = ord;
+        col.name = std::move(cname);
+        col.type = type;
+        col.declared_nullable = decl_null;
+    };
+    add_col(1, 0, "id", data_type::INT, true);
+    add_col(2, 1, "name", data_type::VARCHAR, true);
+    add_col(3, 2, "score", data_type::FLOAT, true);
+    if (pk_id)
+        tbl.schema.primary_key.emplace().columns = {1};
+    return tbl;
+}
+
+bound_column col_ref(table_id tid, std::size_t ord, data_type type, bool is_null,
+                     std::size_t source = 0, std::size_t depth = 0)
+{
+    return bound_column{tid, ord, type, is_null, source, depth};
+}
+
+void build_join_predicates_and_sort()
+{
+    planner p;
+    query_plan plan;
+    {
+        // Self-join: SELECT t0.id, t0.id, t1.name FROM student, student
+        // WHERE t0.id = t1.id AND t0.name = NULL AND t1.name LIKE 'a%'
+        //   AND t0.id IS NOT NULL AND t1.id IN (1, NULL)
+        // ORDER BY t1.score DESC LIMIT 5 OFFSET 2;
+        bound_select q;
+        q.tables.push_back(make_bound_table(10, "student", true));
+        q.tables.push_back(make_bound_table(10, "student", true));
+        const auto t0_id = col_ref(10, 0, data_type::INT, false, 0, 0);
+        const auto t0_name = col_ref(10, 1, data_type::VARCHAR, true, 0, 0);
+        const auto t1_id = col_ref(10, 0, data_type::INT, false, 1, 0);
+        const auto t1_name = col_ref(10, 1, data_type::VARCHAR, true, 1, 0);
+        const auto t1_score = col_ref(10, 2, data_type::FLOAT, true, 1, 0);
+
+        q.where.push_back(bound_comparison{t0_id, comparison_operator::equal, t1_id});
+        q.where.push_back(bound_comparison{t0_name, comparison_operator::equal, value{std::monostate{}}});
+        q.where.push_back(bound_like{t1_name, "a%"});
+        q.where.push_back(bound_null_check{t0_id, true});
+        q.where.push_back(bound_in{t1_id, std::vector<value>{std::int32_t{1}, std::monostate{}}});
+
+        q.order_by = bound_order{t1_score, sort_direction::descending};
+        q.projection = {t0_id, t0_id, t1_name};
+        q.columns = {{"id", data_type::INT, false},
+                     {"id", data_type::INT, false},
+                     {"name", data_type::VARCHAR, true}};
+        q.limit = bound_limit{5, 2};
+
+        plan = p.build(std::move(q));
+    } // Original bound_select is destroyed here.
+
+    validate_plan(plan);
+    CHECK(plan.queries.size() == 1 && plan.root.value == 0);
+    const auto& g = plan.queries[0];
+    const auto& lim = g.at(g.result).get<limit_node>();
+    CHECK(lim.bounds.count == 5 && lim.bounds.offset == 2);
+    const auto& proj = g.at(lim.input).get<project_node>();
+    CHECK(proj.columns.size() == 3);
+    CHECK(proj.output->get<rows_output>().columns.size() == 3);
+    CHECK(g.at(proj.columns[0]).get<column_node>().ordinal == 0);
+    CHECK(g.at(proj.columns[1]).get<column_node>().ordinal == 0);
+    CHECK(g.at(proj.columns[2]).get<column_node>().ordinal == 4); // source 1 col 1 -> slot 3 + 1 = 4
+
+    const auto& sort = g.at(proj.input).get<sort_node>();
+    CHECK(sort.direction == sort_direction::descending);
+    CHECK(g.at(sort.key).get<column_node>().ordinal == 5); // hidden sort column t1.score -> slot 5
+
+    const auto& flt = g.at(sort.input).get<filter_node>();
+    const auto& conj = g.at(flt.condition).get<and_node>();
+    CHECK(conj.terms.size() == 5);
+    CHECK(g.at(conj.terms[0]).is<comparison_node>());
+    CHECK(g.at(conj.terms[1]).is<comparison_node>());
+    const auto& null_cmp = g.at(conj.terms[1]).get<comparison_node>();
+    const auto& null_lit_out = g.at(null_cmp.right).output->get<scalar_output>();
+    CHECK(null_lit_out.type == data_type::VARCHAR && null_lit_out.nullable);
+    CHECK(g.at(conj.terms[2]).is<like_node>());
+    CHECK(g.at(conj.terms[3]).is<null_check_node>());
+    CHECK(g.at(conj.terms[4]).is<in_values_node>());
+
+    const auto& join = g.at(flt.input).get<join_node>();
+    CHECK(g.at(join.left).get<scan_node>().source_index == 0);
+    CHECK(g.at(join.right).get<scan_node>().source_index == 1);
+}
+
+void build_aggregates_and_grouping()
+{
+    planner p;
+    // 1. Global aggregate without GROUP BY.
+    {
+        bound_select q;
+        q.tables.push_back(make_bound_table(20, "scores", true));
+        const auto id = col_ref(20, 0, data_type::INT, false);
+        const auto name = col_ref(20, 1, data_type::VARCHAR, true);
+        const auto score = col_ref(20, 2, data_type::FLOAT, true);
+        q.projection = {
+            bound_aggregate{aggregate_function::count, std::nullopt},
+            bound_aggregate{aggregate_function::average, id},
+            bound_aggregate{aggregate_function::sum, score},
+            bound_aggregate{aggregate_function::minimum, name},
+            bound_aggregate{aggregate_function::maximum, id}
+        };
+        q.columns = {
+            {"COUNT(*)", data_type::INT, false},
+            {"AVG(id)", data_type::FLOAT, true},
+            {"SUM(score)", data_type::FLOAT, true},
+            {"MIN(name)", data_type::VARCHAR, true},
+            {"MAX(id)", data_type::INT, true}
+        };
+        auto plan = p.build(std::move(q));
+        validate_plan(plan);
+        const auto& g = plan.queries[0];
+        const auto& proj = g.at(g.result).get<project_node>();
+        const auto& agg = g.at(proj.input).get<aggregate_node>();
+        CHECK(!agg.group_key.has_value() && agg.aggregates.size() == 5);
+    }
+
+    // 2. GROUP BY with hidden sort column: SELECT COUNT(*) FROM scores GROUP BY name ORDER BY name DESC.
+    {
+        bound_select q;
+        q.tables.push_back(make_bound_table(20, "scores", true));
+        const auto name = col_ref(20, 1, data_type::VARCHAR, true);
+        q.group_by = name;
+        q.order_by = bound_order{name, sort_direction::descending};
+        q.projection = {bound_aggregate{aggregate_function::count, std::nullopt}};
+        q.columns = {{"COUNT(*)", data_type::INT, false}};
+        auto plan = p.build(std::move(q));
+        validate_plan(plan);
+        const auto& g = plan.queries[0];
+        const auto& proj = g.at(g.result).get<project_node>();
+        CHECK(proj.columns.size() == 1 && g.at(proj.columns[0]).get<column_node>().ordinal == 1);
+        const auto& sort = g.at(proj.input).get<sort_node>();
+        CHECK(g.at(sort.key).get<column_node>().ordinal == 0);
+        const auto& agg = g.at(sort.input).get<aggregate_node>();
+        CHECK(agg.group_key.has_value() && agg.aggregates.size() == 1);
+    }
+
+    // 3. GROUP BY without aggregates: SELECT name FROM scores GROUP BY name.
+    {
+        bound_select q;
+        q.tables.push_back(make_bound_table(20, "scores", true));
+        const auto name = col_ref(20, 1, data_type::VARCHAR, true);
+        q.group_by = name;
+        q.projection = {name};
+        q.columns = {{"name", data_type::VARCHAR, true}};
+        auto plan = p.build(std::move(q));
+        validate_plan(plan);
+        const auto& g = plan.queries[0];
+        const auto& proj = g.at(g.result).get<project_node>();
+        const auto& agg = g.at(proj.input).get<aggregate_node>();
+        CHECK(agg.group_key.has_value() && agg.aggregates.empty());
+    }
+
+    // 4. Ungrouped local column in aggregate query must fail with internal_error.
+    {
+        bound_select q;
+        q.tables.push_back(make_bound_table(20, "scores", true));
+        const auto id = col_ref(20, 0, data_type::INT, false);
+        const auto name = col_ref(20, 1, data_type::VARCHAR, true);
+        q.group_by = name;
+        q.projection = {id, bound_aggregate{aggregate_function::count, std::nullopt}};
+        q.columns = {{"id", data_type::INT, false}, {"COUNT(*)", data_type::INT, false}};
+        expect(error_code::internal_error, [&] { (void)p.build(std::move(q)); });
+    }
+}
+
+void build_correlated_subqueries()
+{
+    // 3-level nested query Q0 -> Q1 -> Q2:
+    // Q0: SELECT t0.id FROM t0 WHERE t0.id = (
+    //       Q1: SELECT t1.id FROM t1 WHERE t1.id IN (
+    //             Q2: SELECT t2.id FROM t2 WHERE t2.id = t1.id AND t2.id = t0.id AND t2.id > t0.id
+    //           )
+    //     )
+    auto q2 = std::make_unique<bound_select>();
+    q2->tables.push_back(make_bound_table(32, "t2", true));
+    const auto t2_id = col_ref(32, 0, data_type::INT, false, 0, 0);
+    const auto q2_ref_t1 = col_ref(31, 0, data_type::INT, false, 0, 1);
+    const auto q2_ref_t0 = col_ref(30, 0, data_type::INT, false, 0, 2);
+    q2->where.push_back(bound_comparison{t2_id, comparison_operator::equal, q2_ref_t1});
+    q2->where.push_back(bound_comparison{t2_id, comparison_operator::equal, q2_ref_t0});
+    q2->where.push_back(bound_comparison{t2_id, comparison_operator::greater, q2_ref_t0});
+    q2->projection = {t2_id};
+    q2->columns = {{"id", data_type::INT, false}};
+
+    auto q1 = std::make_unique<bound_select>();
+    q1->tables.push_back(make_bound_table(31, "t1", true));
+    const auto t1_id = col_ref(31, 0, data_type::INT, false, 0, 0);
+    q1->where.push_back(bound_in{t1_id, bound_subquery{std::move(q2)}});
+    q1->projection = {t1_id};
+    q1->columns = {{"id", data_type::INT, false}};
+
+    bound_select q0;
+    q0.tables.push_back(make_bound_table(30, "t0", true));
+    const auto t0_id = col_ref(30, 0, data_type::INT, false, 0, 0);
+    q0.where.push_back(bound_comparison{t0_id, comparison_operator::equal, bound_subquery{std::move(q1)}});
+    q0.projection = {t0_id};
+    q0.columns = {{"id", data_type::INT, false}};
+
+    planner p;
+    auto plan = p.build(std::move(q0));
+    validate_plan(plan);
+    CHECK(plan.queries.size() == 3);
+    CHECK(plan.queries[0].parameters.empty());
+    CHECK(plan.queries[1].parameters.size() == 1); // Forwarded capture of t0.id
+    CHECK(plan.queries[2].parameters.size() == 2); // Distinct slots for t1.id (depth 1) and t0.id (depth 2), deduped!
+
+    // Scalar subquery output must be nullable even though Q1 returns NOT NULL PK t1.id.
+    const auto& g0 = plan.queries[0];
+    const auto& f0 = g0.at(g0.at(g0.result).get<project_node>().input).get<filter_node>();
+    const auto& cmp0 = g0.at(f0.condition).get<comparison_node>();
+    const auto& sub0 = g0.at(cmp0.right).get<scalar_subquery_node>();
+    CHECK(sub0.output->get<scalar_output>().nullable);
+    CHECK(sub0.call.query.value == 1 && sub0.call.arguments.size() == 1);
+    CHECK(g0.at(sub0.call.arguments[0]).is<column_node>());
+
+    // Q1 passes local column_node for t1.id and parameter_node for forwarded t0.id to Q2.
+    const auto& g1 = plan.queries[1];
+    const auto& f1 = g1.at(g1.at(g1.result).get<project_node>().input).get<filter_node>();
+    const auto& in1 = g1.at(f1.condition).get<in_subquery_node>();
+    CHECK(in1.call.query.value == 2 && in1.call.arguments.size() == 2);
+    CHECK(g1.at(in1.call.arguments[0]).is<column_node>());
+    CHECK(g1.at(in1.call.arguments[1]).is<parameter_node>());
+    CHECK(g1.at(in1.call.arguments[1]).get<parameter_node>().ordinal == 0);
+}
+
+void build_errors_and_budgets()
+{
+    planner p;
+    auto make_simple = []()
+    {
+        bound_select q;
+        q.tables.push_back(make_bound_table(40, "t", true));
+        const auto id = col_ref(40, 0, data_type::INT, false);
+        q.projection = {id};
+        q.columns = {{"id", data_type::INT, false}};
+        return q;
+    };
+
+    // Invalid options -> invalid_argument.
+    {
+        planner_options opts;
+        opts.max_nodes = 0;
+        expect(error_code::invalid_argument, [&] { (void)p.build(make_simple(), opts); });
+    }
+
+    // Node budget -> resource_limit.
+    {
+        planner_options opts;
+        opts.max_nodes = 2; // Simple SELECT needs Scan + Column + Project = 3 nodes.
+        expect(error_code::resource_limit, [&] { (void)p.build(make_simple(), opts); });
+    }
+
+    // Query count & call depth budgets -> resource_limit.
+    {
+        auto make_nested = [&]()
+        {
+            auto inner = std::make_unique<bound_select>(make_simple());
+            auto outer = make_simple();
+            const auto id = col_ref(40, 0, data_type::INT, false);
+            outer.where.push_back(bound_in{id, bound_subquery{std::move(inner)}});
+            return outer;
+        };
+        planner_options opts;
+        opts.max_queries = 1;
+        expect(error_code::resource_limit, [&] { (void)p.build(make_nested(), opts); });
+        opts.max_queries = 10;
+        opts.max_depth = 1;
+        expect(error_code::resource_limit, [&] { (void)p.build(make_nested(), opts); });
+    }
+
+    // Memory budget -> resource_limit.
+    {
+        planner_options opts;
+        opts.memory_limit_bytes = 64;
+        expect(error_code::resource_limit, [&] { (void)p.build(make_simple(), opts); });
+    }
+
+    // Malformed bound_select structures -> internal_error.
+    {
+        bound_select empty;
+        expect(error_code::internal_error, [&] { (void)p.build(std::move(empty)); });
+
+        auto null_sub = make_simple();
+        null_sub.where.push_back(bound_in{col_ref(40, 0, data_type::INT, false), bound_subquery{nullptr}});
+        expect(error_code::internal_error, [&] { (void)p.build(std::move(null_sub)); });
+
+        auto bad_root_scope = make_simple();
+        bad_root_scope.where.push_back(bound_null_check{col_ref(40, 0, data_type::INT, false, 0, 1), false});
+        expect(error_code::internal_error, [&] { (void)p.build(std::move(bad_root_scope)); });
+
+        auto bad_nan = make_simple();
+        bad_nan.where.push_back(bound_comparison{col_ref(40, 2, data_type::FLOAT, true),
+            comparison_operator::equal, value{std::numeric_limits<double>::quiet_NaN()}});
+        expect(error_code::internal_error, [&] { (void)p.build(std::move(bad_nan)); });
+
+        auto multi_col_sub = std::make_unique<bound_select>(make_simple());
+        multi_col_sub->projection.push_back(col_ref(40, 0, data_type::INT, false));
+        multi_col_sub->columns.push_back({"id", data_type::INT, false});
+        auto caller = make_simple();
+        caller.where.push_back(bound_in{col_ref(40, 0, data_type::INT, false),
+            bound_subquery{std::move(multi_col_sub)}});
+        expect(error_code::internal_error, [&] { (void)p.build(std::move(caller)); });
+    }
+}
+
 } // namespace
 
 int main()
@@ -485,6 +803,10 @@ int main()
         deep_graph_and_physical_budget();
         subquery_index_operands();
         physical_choices();
+        build_join_predicates_and_sort();
+        build_aggregates_and_grouping();
+        build_correlated_subqueries();
+        build_errors_and_budgets();
     }
     catch (const std::exception& error)
     {

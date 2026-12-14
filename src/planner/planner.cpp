@@ -1417,6 +1417,269 @@ query_id plan_builder::build_query(bound_select query, std::vector<bound_column>
     return frame.id;
 }
 
+struct plan_analyzer
+{
+    const query_plan& plan;
+    const planner_options& options;
+    std::size_t remaining = 0;
+
+    plan_analyzer(const query_plan& target, const planner_options& opts)
+        : plan(target), options(opts), remaining(opts.memory_limit_bytes)
+    {
+    }
+
+    [[noreturn]] void fail(const char* reason, error_code code = error_code::internal_error) const
+    {
+        throw db_error(code, std::string("graph_analyzer::analyze: ") + reason);
+    }
+
+    void charge(std::size_t count, std::size_t width = 1)
+    {
+        if (width > 0 && count > remaining / width)
+            fail("memory budget exceeded", error_code::resource_limit);
+        remaining -= count * width;
+    }
+
+    // Kahn's order where edges go from user -> dependency, so iterating the
+    // returned order in reverse visits every dependency before its users.
+    template<class Edges>
+    std::vector<std::size_t> topological_order(std::size_t count, Edges edges)
+    {
+        charge(count, 2 * sizeof(std::size_t));
+        std::vector<std::size_t> degree(count, 0);
+        std::vector<std::size_t> order;
+        order.reserve(count);
+        for (std::size_t i = 0; i < count; ++i)
+            edges(i, [&](std::size_t child) {
+                ++degree[child];
+            });
+        for (std::size_t i = 0; i < count; ++i)
+            if (degree[i] == 0)
+                order.push_back(i);
+
+        for (std::size_t head = 0; head < order.size(); ++head)
+            edges(order[head], [&](std::size_t child) {
+                if (--degree[child] == 0)
+                    order.push_back(child);
+            });
+        if (order.size() != count)
+            fail("dependency cycle encountered during analysis");
+        return order;
+    }
+
+    void add_row(std::vector<node_id>& rows, node_id id)
+    {
+        const auto pos = std::lower_bound(rows.begin(), rows.end(), id,
+            [](node_id lhs, node_id rhs) { return lhs.value < rhs.value; });
+        if (pos != rows.end() && pos->value == id.value)
+            return;
+        charge(sizeof(node_id));
+        rows.insert(pos, id);
+    }
+
+    void add_parameter(std::vector<std::size_t>& params, std::size_t slot)
+    {
+        const auto pos = std::lower_bound(params.begin(), params.end(), slot);
+        if (pos != params.end() && *pos == slot)
+            return;
+        charge(sizeof(std::size_t));
+        params.insert(pos, slot);
+    }
+
+    void merge_rows(std::vector<node_id>& dst, const std::vector<node_id>& src,
+                    node_id exclude = {})
+    {
+        for (node_id id : src)
+            if (id.value != exclude.value)
+                add_row(dst, id);
+    }
+
+    void merge_parameters(std::vector<std::size_t>& dst, const std::vector<std::size_t>& src)
+    {
+        for (std::size_t slot : src)
+            add_parameter(dst, slot);
+    }
+
+    void merge_all(node_dependencies& dst, const node_dependencies& src,
+                   node_id exclude_row = {})
+    {
+        merge_rows(dst.rows, src.rows, exclude_row);
+        merge_parameters(dst.parameters, src.parameters);
+        dst.contains_subquery = dst.contains_subquery || src.contains_subquery;
+        dst.may_raise = dst.may_raise || src.may_raise;
+    }
+
+    plan_analysis analyze()
+    {
+        charge(sizeof(plan_analysis));
+        charge(plan.queries.size(), sizeof(query_analysis));
+
+        plan_analysis result;
+        result.queries.resize(plan.queries.size());
+        for (std::size_t q = 0; q < plan.queries.size(); ++q)
+        {
+            const std::size_t count = plan.queries[q].nodes.size();
+            charge(count, sizeof(node_dependencies));
+            result.queries[q].nodes.resize(count);
+        }
+
+        const std::size_t budget_before_calls = remaining;
+        const auto call_order = topological_order(plan.queries.size(),
+            [&](std::size_t q, auto visit)
+            {
+                const auto& nodes = plan.queries[q].nodes;
+                for (const auto& ptr : nodes)
+                {
+                    if (const auto* sub = ptr->get_if<scalar_subquery_node>())
+                        visit(sub->call.query.value);
+                    else if (const auto* in = ptr->get_if<in_subquery_node>())
+                        visit(in->call.query.value);
+                }
+            });
+        // Release the call-graph degree scratch budget once call_order is built;
+        // call_order itself stays alive until all queries finish.
+        remaining = budget_before_calls;
+        charge(call_order.size(), sizeof(std::size_t));
+
+        for (auto qit = call_order.rbegin(); qit != call_order.rend(); ++qit)
+        {
+            const std::size_t q = *qit;
+            const query_graph& graph = plan.queries[q];
+            auto& local_facts = result.queries[q].nodes;
+
+            const std::size_t before_local_topo = remaining;
+            const auto node_order = topological_order(graph.nodes.size(),
+                [&](std::size_t n, auto visit)
+                {
+                    for_each_child(*graph.nodes[n], [&](node_id child) {
+                        visit(child.value);
+                    });
+                });
+            remaining = before_local_topo;
+            charge(node_order.size(), sizeof(std::size_t));
+
+            for (auto nit = node_order.rbegin(); nit != node_order.rend(); ++nit)
+            {
+                const std::size_t n = *nit;
+                const graph_node& current = *graph.nodes[n];
+                node_dependencies deps;
+                deps.may_raise = false;
+
+                switch (current.kind())
+                {
+                    case node_kind::literal:
+                    case node_kind::truth_literal:
+                    case node_kind::scan:
+                        break;
+                    case node_kind::parameter:
+                        add_parameter(deps.parameters, current.get<parameter_node>().ordinal);
+                        break;
+                    case node_kind::column:
+                        // Stop at the referenced relation's current row; do not expand to Scans.
+                        add_row(deps.rows, current.get<column_node>().input);
+                        break;
+                    case node_kind::comparison:
+                    {
+                        const auto& cmp = current.get<comparison_node>();
+                        merge_all(deps, local_facts[cmp.left.value]);
+                        merge_all(deps, local_facts[cmp.right.value]);
+                        break;
+                    }
+                    case node_kind::null_check:
+                        merge_all(deps, local_facts[current.get<null_check_node>().input.value]);
+                        break;
+                    case node_kind::like:
+                        merge_all(deps, local_facts[current.get<like_node>().input.value]);
+                        break;
+                    case node_kind::in_values:
+                        merge_all(deps, local_facts[current.get<in_values_node>().input.value]);
+                        break;
+                    case node_kind::logical_and:
+                    {
+                        for (node_id term : current.get<and_node>().terms)
+                            merge_all(deps, local_facts[term.value]);
+                        break;
+                    }
+                    case node_kind::scalar_subquery:
+                    {
+                        const auto& sub = current.get<scalar_subquery_node>();
+                        deps.contains_subquery = true;
+                        // Scalar subquery may always raise a multi-row cardinality error.
+                        deps.may_raise = true;
+                        for (node_id arg : sub.call.arguments)
+                            merge_all(deps, local_facts[arg.value]);
+                        break;
+                    }
+                    case node_kind::in_subquery:
+                    {
+                        const auto& in = current.get<in_subquery_node>();
+                        deps.contains_subquery = true;
+                        merge_all(deps, local_facts[in.input.value]);
+                        for (node_id arg : in.call.arguments)
+                            merge_all(deps, local_facts[arg.value]);
+                        const query_graph& callee = plan.queries[in.call.query.value];
+                        const auto& callee_result = result.queries[in.call.query.value].nodes[callee.result.value];
+                        deps.may_raise = deps.may_raise || callee_result.may_raise;
+                        break;
+                    }
+                    case node_kind::join:
+                    {
+                        const auto& join = current.get<join_node>();
+                        merge_all(deps, local_facts[join.left.value]);
+                        merge_all(deps, local_facts[join.right.value]);
+                        break;
+                    }
+                    case node_kind::filter:
+                    {
+                        const auto& flt = current.get<filter_node>();
+                        merge_all(deps, local_facts[flt.input.value]);
+                        merge_all(deps, local_facts[flt.condition.value], flt.input);
+                        break;
+                    }
+                    case node_kind::project:
+                    {
+                        const auto& proj = current.get<project_node>();
+                        merge_all(deps, local_facts[proj.input.value]);
+                        for (node_id col : proj.columns)
+                            merge_all(deps, local_facts[col.value], proj.input);
+                        break;
+                    }
+                    case node_kind::aggregate:
+                    {
+                        const auto& agg = current.get<aggregate_node>();
+                        merge_all(deps, local_facts[agg.input.value]);
+                        if (agg.group_key)
+                            merge_all(deps, local_facts[agg.group_key->value], agg.input);
+                        for (const auto& term : agg.aggregates)
+                            if (term.argument)
+                                merge_all(deps, local_facts[term.argument->value], agg.input);
+                        for (node_id dep_col : agg.dependent_columns)
+                            merge_all(deps, local_facts[dep_col.value], agg.input);
+                        break;
+                    }
+                    case node_kind::sort:
+                    {
+                        const auto& sort = current.get<sort_node>();
+                        merge_all(deps, local_facts[sort.input.value]);
+                        merge_all(deps, local_facts[sort.key.value], sort.input);
+                        break;
+                    }
+                    case node_kind::limit:
+                        merge_all(deps, local_facts[current.get<limit_node>().input.value]);
+                        break;
+                }
+
+                local_facts[n] = std::move(deps);
+            }
+
+            // Reclaim per-query node_order scratch budget before the next query.
+            remaining += node_order.size() * sizeof(std::size_t);
+        }
+
+        return result;
+    }
+};
+
 } // namespace
 
 namespace db
@@ -1886,6 +2149,12 @@ query_plan planner::build(bound_select query, planner_options options) const
         Results belong to this exact graph revision. Array sizes cannot prove freshness;
         callers must reanalyze after rewrites because no revision token exists yet.
 */
+
+plan_analysis graph_analyzer::analyze(const query_plan& plan, planner_options options) const
+{
+    validate_plan(plan, options);
+    return plan_analyzer{plan, options}.analyze();
+}
 
 
 /*
