@@ -23,7 +23,7 @@ db_error cli_error(std::string message) {
 
     fields:
         help/batch/initialize : Boolean switches, initially false.
-        data_directory        : Storage path text, initially "./data"; unused by the current shell.
+        data_directory        : Storage path text, initially "./data".
         database              : Requested database name, initially empty.
         import_file/table     : Paired import source and destination names, initially empty.
 
@@ -92,16 +92,15 @@ CliOptions parse_cli(int argc, char* argv[]) {
 */
 void print_help(std::ostream& output) {
     output << "Usage: mydb [options]\n"
-              "IDBS C++17 starter; SQL execution is not implemented.\n"
-              "Storage is not yet connected to the SQL shell.\n\n"
-              "  -h, --help              Show this help and exit\n"
-              "  -b, --batch             Read one SQL statement per line, without prompts\n"
-              "      --init              Exit successfully; no persistent state exists yet\n"
-              "      --data_dir PATH     Reserve the data path (default: ./data; unused yet)\n"
-              "  -d, --database NAME     Select a database (not implemented)\n"
+              "IDBS C++17 database engine shell.\n\n"
+              "  -h, --help              Show this help and exit without opening storage\n"
+              "  -b, --batch             Read SQL without prompts and emit CSV blocks terminated by @\n"
+              "      --init              Initialize or reset the data directory and exit\n"
+              "      --data_dir PATH     Storage data directory (default: ./data)\n"
+              "  -d, --database NAME     Select an existing database on startup\n"
               "  -f, --file PATH         Import a file (not implemented; requires --table)\n"
               "  -t, --table NAME        Import target (requires --file)\n\n"
-              "Type exit or send EOF to stop. Unsupported SQL emits !ERROR and @.\n";
+              "Type exit on its own line or send EOF to shut down cleanly.\n";
 }
 
 }  // namespace db
