@@ -39,6 +39,12 @@ target_include_directories(db_record PUBLIC "${PROJECT_SOURCE_DIR}/include")
 target_link_libraries(db_record PUBLIC db_storage)
 idbs_configure_target(db_record)
 
+# Disk B+ tree index library. Catalog and execution integration belong to later stages.
+add_library(db_index STATIC src/index/index.cpp)
+target_include_directories(db_index PUBLIC "${PROJECT_SOURCE_DIR}/include")
+target_link_libraries(db_index PUBLIC db_record)
+idbs_configure_target(db_index)
+
 # Vendored nlohmann/json 3.12.0; configure and build never download dependencies.
 add_library(nlohmann_json INTERFACE)
 add_library(nlohmann_json::nlohmann_json ALIAS nlohmann_json)
@@ -77,8 +83,6 @@ add_executable(mydb src/main.cpp)
 target_link_libraries(mydb PRIVATE db_execution)
 idbs_configure_target(mydb)
 
-# Add the index library when it has sources. The engine is callable as a library;
-# linking it does not yet connect the CLI to engine::execute_sql.
 # db_parser exposes the generated grammar through its public headers.
 include(CTest)
 if(BUILD_TESTING)
