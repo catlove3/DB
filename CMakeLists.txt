@@ -86,6 +86,12 @@ idbs_configure_target(mydb)
 # db_parser exposes the generated grammar through its public headers.
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(unit_index tests/unit/test_index.cpp)
+    target_link_libraries(unit_index PRIVATE db_index)
+    idbs_configure_target(unit_index)
+    add_test(NAME unit_index COMMAND unit_index)
+    set_tests_properties(unit_index PROPERTIES TIMEOUT 30)
+
     add_executable(unit_planner tests/unit/test_planner.cpp)
     target_link_libraries(unit_planner PRIVATE db_planner)
     idbs_configure_target(unit_planner)

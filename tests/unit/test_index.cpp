@@ -1,0 +1,384 @@
+#include <db/index/index.h>
+#include <db/storage/buffer_pool.h>
+#include <db/storage/file_manager.h>
+#include <algorithm>
+#include <cstdint>
+#include <filesystem>
+#include <iostream>
+#include <limits>
+#include <random>
+#include <set>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+#include <unistd.h>
+
+using namespace db;
+namespace fs = std::filesystem;
+
+namespace
+{
+
+int failures = 0;
+
+#define CHECK(condition)                                                     \
+    do                                                                       \
+    {                                                                        \
+        if(!(condition))                                                     \
+        {                                                                    \
+            std::cerr << __FILE__ << ":" << __LINE__                         \
+                      << ": CHECK failed: " #condition << '\n';              \
+            ++failures;                                                      \
+        }                                                                    \
+    } while(false)
+
+template<class F>
+void expect_error(error_code expected, F&& fn)
+{
+    try
+    {
+        fn();
+        std::cerr << "Expected error_code=" << error_code_name(expected)
+                  << " but succeeded\n";
+        ++failures;
+    }
+    catch(const db_error& error)
+    {
+        if(error.code() != expected)
+        {
+            std::cerr << "Expected error_code=" << error_code_name(expected)
+                      << " got " << error_code_name(error.code())
+                      << " (" << error.what() << ")\n";
+            ++failures;
+        }
+    }
+}
+
+struct temp_dir
+{
+    fs::path path;
+    temp_dir()
+    {
+        path = fs::temp_directory_path() / ("idbs_index_" + std::to_string(getpid()));
+        std::error_code ec;
+        fs::remove_all(path, ec);
+        fs::create_directories(path);
+    }
+    ~temp_dir()
+    {
+        std::error_code ec;
+        fs::remove_all(path, ec);
+    }
+};
+
+row_codec int_codec()
+{
+    return row_codec({column_spec{data_type::INT, 0, false}});
+}
+
+row_codec composite_int_varchar_codec()
+{
+    return row_codec({
+        column_spec{data_type::INT, 0, false},
+        column_spec{data_type::VARCHAR, 16, false}
+    });
+}
+
+rid make_rid(page_id pid, slot_id sid)
+{
+    rid id;
+    id.pid = pid;
+    id.sid = sid;
+    return id;
+}
+
+using int_entry = std::tuple<std::int32_t, page_id, slot_id>;
+
+std::vector<int_entry> scan_all_int(const bplus_tree& tree, index_range range = {})
+{
+    std::vector<int_entry> out;
+    index_cursor cur = tree.scan(std::move(range));
+    while(std::optional<index_item> item = cur.next())
+    {
+        CHECK(item->key.size() == 1);
+        out.emplace_back(std::get<std::int32_t>(item->key[0]), item->id.pid, item->id.sid);
+    }
+    CHECK(!cur.active());
+    CHECK(!cur.next().has_value());
+    return out;
+}
+
+void verify_against_oracle(const bplus_tree& tree, const std::set<int_entry>& oracle)
+{
+    tree.check_tree();
+    CHECK(tree.entry_count() == oracle.size());
+    const std::vector<int_entry> actual = scan_all_int(tree);
+    CHECK(actual.size() == oracle.size());
+    std::size_t idx = 0;
+    for(const int_entry& expected : oracle)
+    {
+        if(idx >= actual.size())
+            break;
+        CHECK(actual[idx] == expected);
+        ++idx;
+    }
+}
+
+void test_capacity_and_initialize(temp_dir& tmp)
+{
+    expect_error(error_code::invalid_argument, [] { (void)bplus_tree::natural_capacity(0); });
+    expect_error(error_code::value_out_of_range, [] { (void)bplus_tree::natural_capacity(3000); });
+
+    const row_codec codec = int_codec();
+    CHECK(codec.record_size() == 5); // 1 null-bitmap byte + 4 INT bytes
+    const std::uint32_t expected_cap =
+        static_cast<std::uint32_t>((page_size - index_node_header_bytes) /
+                                   (codec.record_size() + index_entry_overhead_bytes));
+    CHECK(bplus_tree::natural_capacity(codec.record_size()) == expected_cap);
+
+    file_manager fm;
+    buffer_pool_manager bpm(fm, 8);
+    const fs::path p = tmp.path / "init.idx";
+
+    expect_error(error_code::invalid_argument, [&] {
+        bplus_tree::initialize(fm, bpm, "", codec);
+    });
+    expect_error(error_code::invalid_argument, [&] {
+        bplus_tree::initialize(fm, bpm, p, codec, bplus_tree_options{3});
+    });
+    expect_error(error_code::invalid_argument, [&] {
+        bplus_tree::initialize(fm, bpm, p, codec, bplus_tree_options{expected_cap + 1});
+    });
+    CHECK(!fs::exists(p));
+
+    bplus_tree::initialize(fm, bpm, p, codec, bplus_tree_options{4});
+    CHECK(fs::exists(p));
+
+    // Re-initializing an existing path fails without destroying it.
+    expect_error(error_code::object_exists, [&] {
+        bplus_tree::initialize(fm, bpm, p, codec, bplus_tree_options{4});
+    });
+
+    // Opening with a mismatched key_size codec fails cleanly.
+    expect_error(error_code::invalid_format, [&] {
+        bplus_tree bad(fm, bpm, p, composite_int_varchar_codec());
+    });
+
+    bplus_tree tree(fm, bpm, p, codec);
+    CHECK(tree.is_open());
+    CHECK(tree.key_size() == codec.record_size());
+    CHECK(tree.node_capacity() == 4);
+    CHECK(tree.entry_count() == 0);
+    tree.check_tree();
+
+    CHECK(!tree.contains({std::int32_t{42}}));
+    CHECK(!tree.contains({std::int32_t{42}}, make_rid(2, 0)));
+    CHECK(tree.find({std::int32_t{42}}).empty());
+
+    index_cursor empty_cur = tree.scan();
+    CHECK(!empty_cur.active());
+    CHECK(!empty_cur.next().has_value());
+    CHECK(!empty_cur.next().has_value());
+
+    tree.close();
+    CHECK(!tree.is_open());
+    // close() is idempotent.
+    tree.close();
+    expect_error(error_code::invalid_argument, [&] { (void)tree.entry_count(); });
+}
+
+void test_validation_and_cursor_locking(temp_dir& tmp)
+{
+    file_manager fm;
+    buffer_pool_manager bpm(fm, 6);
+    const fs::path p = tmp.path / "validate.idx";
+    const row_codec codec = int_codec();
+    bplus_tree::initialize(fm, bpm, p, codec, bplus_tree_options{4});
+
+    bplus_tree tree(fm, bpm, p, codec);
+
+    // Invalid key / RID arguments leave tree unchanged.
+    expect_error(error_code::invalid_argument, [&] { tree.insert({std::monostate{}}, make_rid(2, 0)); });
+    expect_error(error_code::invalid_argument, [&] { tree.insert({}, make_rid(2, 0)); });
+    expect_error(error_code::invalid_argument, [&] { tree.insert({std::int32_t{1}, std::int32_t{2}}, make_rid(2, 0)); });
+    expect_error(error_code::type_mismatch, [&] { tree.insert({std::string("hi")}, make_rid(2, 0)); });
+    expect_error(error_code::invalid_rid, [&] { tree.insert({std::int32_t{1}}, make_rid(0, 0)); });
+    expect_error(error_code::invalid_rid, [&] { tree.insert({std::int32_t{1}}, make_rid(1, 0)); });
+    expect_error(error_code::invalid_rid, [&] { tree.insert({std::int32_t{1}}, make_rid(invalid_page_id, 0)); });
+    expect_error(error_code::invalid_rid, [&] { tree.insert({std::int32_t{1}}, make_rid(2, invalid_slot_id)); });
+    CHECK(tree.entry_count() == 0);
+
+    // Insert duplicate user keys with distinct RIDs; reject exact duplicate.
+    tree.insert({std::int32_t{10}}, make_rid(2, 5));
+    tree.insert({std::int32_t{10}}, make_rid(2, 1));
+    tree.insert({std::int32_t{10}}, make_rid(3, 0));
+    expect_error(error_code::internal_error, [&] {
+        tree.insert({std::int32_t{10}}, make_rid(2, 5));
+    });
+    CHECK(tree.entry_count() == 3);
+    CHECK(tree.contains({std::int32_t{10}}));
+    CHECK(tree.contains({std::int32_t{10}}, make_rid(2, 1)));
+    CHECK(!tree.contains({std::int32_t{10}}, make_rid(2, 2)));
+
+    const std::vector<rid> rids = tree.find({std::int32_t{10}});
+    CHECK(rids.size() == 3);
+    CHECK(rids[0] == make_rid(2, 1));
+    CHECK(rids[1] == make_rid(2, 5));
+    CHECK(rids[2] == make_rid(3, 0));
+
+    // Missing erase returns false without mutating.
+    CHECK(!tree.erase({std::int32_t{10}}, make_rid(2, 99)));
+    CHECK(!tree.erase({std::int32_t{99}}, make_rid(2, 1)));
+    CHECK(tree.entry_count() == 3);
+
+    // Active cursor blocks mutations and close.
+    {
+        index_cursor cur = tree.scan();
+        CHECK(cur.active());
+        expect_error(error_code::resource_busy, [&] { tree.insert({std::int32_t{20}}, make_rid(2, 0)); });
+        expect_error(error_code::resource_busy, [&] { (void)tree.erase({std::int32_t{10}}, make_rid(2, 1)); });
+        expect_error(error_code::resource_busy, [&] { tree.close(); });
+
+        // Move construction preserves active registration.
+        index_cursor moved(std::move(cur));
+        CHECK(!cur.active());
+        CHECK(moved.active());
+        expect_error(error_code::invalid_argument, [&] { (void)cur.next(); });
+        expect_error(error_code::resource_busy, [&] { tree.insert({std::int32_t{20}}, make_rid(2, 0)); });
+
+        std::optional<index_item> first = moved.next();
+        CHECK(first.has_value() && first->id == make_rid(2, 1));
+        moved.close();
+        CHECK(!moved.active());
+        expect_error(error_code::invalid_argument, [&] { (void)moved.next(); });
+    }
+
+    // Mutations work again after cursor closes.
+    tree.insert({std::int32_t{20}}, make_rid(2, 0));
+    CHECK(tree.entry_count() == 4);
+    tree.check_tree();
+    tree.close();
+}
+
+void test_small_capacity_oracle(temp_dir& tmp, std::uint32_t capacity)
+{
+    file_manager fm;
+    // Small 4-frame buffer pool forces frequent evictions and writebacks.
+    buffer_pool_manager bpm(fm, 4);
+    const fs::path p = tmp.path / ("oracle_cap_" + std::to_string(capacity) + ".idx");
+    const row_codec codec = int_codec();
+    bplus_tree::initialize(fm, bpm, p, codec, bplus_tree_options{capacity});
+
+    bplus_tree tree(fm, bpm, p, codec);
+    std::set<int_entry> oracle;
+
+    // Phase A: Ascending inserts with duplicates (multi-level splits).
+    for(std::int32_t k = 0; k < 60; ++k)
+    {
+        const rid id = make_rid(static_cast<page_id>(2 + (k / 10)), static_cast<slot_id>(k % 10));
+        tree.insert({k / 2}, id);
+        oracle.emplace(k / 2, id.pid, id.sid);
+        if(k % 5 == 0)
+            verify_against_oracle(tree, oracle);
+    }
+    verify_against_oracle(tree, oracle);
+
+    // Phase B: Descending inserts.
+    for(std::int32_t k = 120; k >= 70; --k)
+    {
+        const rid id = make_rid(10, static_cast<slot_id>(k));
+        tree.insert({k}, id);
+        oracle.emplace(k, id.pid, id.sid);
+    }
+    verify_against_oracle(tree, oracle);
+
+    // Phase C: Deterministic random interleaved inserts & erases.
+    std::mt19937 rng(capacity * 1337u + 42u);
+    std::uniform_int_distribution<std::int32_t> key_dist(-20, 140);
+    std::uniform_int_distribution<slot_id> slot_dist(0, 7);
+    std::uniform_int_distribution<int> op_dist(0, 99);
+
+    for(int step = 0; step < 300; ++step)
+    {
+        const int op = op_dist(rng);
+        if(op < 55 || oracle.empty())
+        {
+            const std::int32_t k = key_dist(rng);
+            const rid id = make_rid(static_cast<page_id>(2 + (step % 15)), slot_dist(rng));
+            const int_entry entry{k, id.pid, id.sid};
+            if(oracle.count(entry) != 0)
+            {
+                expect_error(error_code::internal_error, [&] { tree.insert({k}, id); });
+            }
+            else
+            {
+                tree.insert({k}, id);
+                oracle.insert(entry);
+            }
+        }
+        else
+        {
+            std::uniform_int_distribution<std::size_t> pick(0, oracle.size() - 1);
+            auto it = oracle.begin();
+            std::advance(it, static_cast<std::ptrdiff_t>(pick(rng)));
+            const auto [k, pid, sid] = *it;
+            CHECK(tree.erase({k}, make_rid(pid, sid)));
+            CHECK(!tree.erase({k}, make_rid(pid, sid)));
+            oracle.erase(it);
+        }
+
+        if(step % 10 == 0)
+            verify_against_oracle(tree, oracle);
+    }
+    verify_against_oracle(tree, oracle);
+
+    // Phase D: Erase every remaining entry down to empty root leaf (triggers borrow, merge, root shrink).
+    std::vector<int_entry> remaining(oracle.begin(), oracle.end());
+    std::shuffle(remaining.begin(), remaining.end(), rng);
+    for(const int_entry& e : remaining)
+    {
+        const auto [k, pid, sid] = e;
+        CHECK(tree.erase({k}, make_rid(pid, sid)));
+        oracle.erase(e);
+        tree.check_tree();
+        CHECK(tree.entry_count() == oracle.size());
+    }
+    CHECK(tree.entry_count() == 0);
+    CHECK(scan_all_int(tree).empty());
+
+    // Record file size before re-inserting to verify free-page reuse.
+    tree.close();
+    const std::uintmax_t size_after_drain = fs::file_size(p);
+
+    bplus_tree reopened(fm, bpm, p, codec);
+    reopened.check_tree();
+    for(std::int32_t k = 0; k < 40; ++k)
+    {
+        const rid id = make_rid(2, static_cast<slot_id>(k));
+        reopened.insert({k}, id);
+        oracle.emplace(k, id.pid, id.sid);
+    }
+    verify_against_oracle(reopened, oracle);
+    reopened.close();
+    // Free pages from the drained tree should have been reused without growing the file.
+    CHECK(fs::file_size(p) == size_after_drain);
+}
+
+} // namespace
+
+int main()
+{
+    temp_dir tmp;
+    test_capacity_and_initialize(tmp);
+    test_validation_and_cursor_locking(tmp);
+    test_small_capacity_oracle(tmp, 4);
+    test_small_capacity_oracle(tmp, 5);
+
+    if(failures != 0)
+    {
+        std::cerr << failures << " check(s) failed.\n";
+        return 1;
+    }
+    return 0;
+}
