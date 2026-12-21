@@ -2,6 +2,495 @@
 #include <db/common/error.h>
 #include <db/storage/buffer_pool.h>
 #include <db/storage/file_manager.h>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <string>
+
+namespace
+{
+	using namespace db;
+
+	constexpr std::size_t meta_magic_offset = 0;
+	constexpr std::size_t meta_version_offset = 4;
+	constexpr std::size_t meta_key_size_offset = 8;
+	constexpr std::size_t meta_node_capacity_offset = 12;
+	constexpr std::size_t meta_root_offset = 16;
+	constexpr std::size_t meta_first_leaf_offset = 24;
+	constexpr std::size_t meta_free_head_offset = 32;
+	constexpr std::size_t meta_entry_count_offset = 40;
+
+	constexpr std::size_t node_magic_offset = 0;
+	constexpr std::size_t node_kind_offset = 4;
+	constexpr std::size_t node_count_offset = 8;
+	constexpr std::size_t node_reserved1_offset = 12;
+	constexpr std::size_t node_parent_offset = 16;
+	constexpr std::size_t node_previous_offset = 24;
+	constexpr std::size_t node_next_offset = 32;
+	constexpr std::size_t node_reserved2_offset = 40;
+
+	void require(bool condition, error_code code, const char* msg)
+	{
+		if(!condition)
+			throw db_error(
+				code,
+				msg
+			);
+	}
+
+	bool is_valid_rid_shape(const db::rid& id) noexcept
+	{
+		return id.pid != db::invalid_page_id &&
+		       id.sid != db::invalid_slot_id &&
+		       id.pid >= db::first_record_data_page;
+	}
+
+	void valid_rid(const db::rid & id)
+	{
+		require(is_valid_rid_shape(id), db::error_code::invalid_rid, "invalid rid");
+	}
+
+
+	void valid_value(const db::value & v)
+	{
+		if(std::holds_alternative<std::monostate>(v))
+			throw db_error(
+				error_code::invalid_argument,
+				"null is not indexable"
+			);
+		
+		if(
+			std::holds_alternative<double>(v) 		&&
+			!std::isfinite(std::get<double>(v))
+		)
+			throw db_error(
+				error_code::value_out_of_range,
+				"infinite float value occurs"
+			);
+	}
+
+	void match_type(const value& left, const value& right)
+	{
+		if(left.index() != right.index())
+			throw db_error(
+				error_code::type_mismatch,
+				"value type mismatch"
+			);
+	}
+
+	template<class T>
+	int compare_value(const value& left, const value& right)
+	{
+		decltype(auto) left_ = std::get<T>(left);
+		decltype(auto) right_ = std::get<T>(right);
+
+		if(left_ < right_)
+			return -1;
+		if(left_ > right_)
+			return 1;
+
+		return 0;
+	}
+
+	[[nodiscard]] int compare_index_value(const value& left, const value& right)
+	{
+		valid_value(left);
+		valid_value(right);
+		match_type(left,right);
+
+		
+		switch(left.index())
+		{
+			case 1:
+			{
+				return compare_value<std::int32_t>(left,right);
+			}
+			case 2:
+			{
+				return compare_value<double>(left,right);
+			}
+			case 3:
+			{
+				return compare_value<std::string>(left,right);
+			}
+		}
+
+		throw db_error(
+			error_code::internal_error,
+			"unexpected index value type"
+		);
+	}
+
+
+
+
+	[[nodiscard]] int compare_index_key(const index_key& left, const index_key& right)
+	{
+		require(
+			!left.empty() && left.size() == right.size(),
+			error_code::invalid_argument,
+			"invalid key argument" 
+		);
+
+		for(std::size_t i = 0;i < left.size();++i)
+		{
+			int res = compare_index_value(left[i],right[i]);
+			if(res != 0)
+				return res;
+		}
+
+		return 0;
+	}
+
+
+	[[nodiscard]] int compare_physical_key(const index_key& left_key, rid left_rid,
+                                       	   const index_key& right_key, rid right_rid)
+	{
+		int res = compare_index_key(left_key,right_key);
+		if(res != 0)
+			return res;
+		
+		if(left_rid.pid < right_rid.pid)
+			return -1;
+		if(left_rid.pid > right_rid.pid)
+			return 1;
+		if(left_rid.sid < right_rid.sid)
+			return -1;
+		if(left_rid.sid > right_rid.sid)
+			return 1;
+		
+		return 0;
+	}
+
+
+    bool is_valid_node_page(page_id pid, page_id num_pages) noexcept
+    {
+        return  pid != invalid_page_id          &&
+                pid >= first_index_node_page    &&
+                pid < num_pages;
+    }
+
+    void require_zero_bytes(const page& p, std::size_t begin, std::size_t end)
+    {
+        require(begin <= end && end <= p.size(),
+                error_code::internal_error,
+                "invalid page zero-check range");
+        for(std::size_t i = begin; i < end; ++i)
+        {
+            if(p[i] != std::byte{0})
+                throw db_error(
+                    error_code::invalid_format,
+                    "non-zero reserved or trailing bytes in index page"
+                );
+        }
+    }
+
+    void require_stored_key_valid(const index_key& key)
+    {
+        require(!key.empty(), error_code::invalid_format, "empty decoded index key");
+        for(const value& v : key)
+        {
+            if(std::holds_alternative<std::monostate>(v))
+                throw db_error(
+                    error_code::invalid_format,
+                    "null value stored in index key"
+                );
+            if(std::holds_alternative<double>(v) && !std::isfinite(std::get<double>(v)))
+                throw db_error(
+                    error_code::invalid_format,
+                    "non-finite float stored in index key"
+                );
+        }
+    }
+
+    void encode_meta_page(page& p, const index_meta& meta)
+    {
+        require(meta.key_size > 0,
+                error_code::internal_error,
+                "index metadata key_size must be positive");
+        const std::uint32_t max_cap = bplus_tree::natural_capacity(meta.key_size);
+        require(meta.node_capacity >= Inode_min_capacity && meta.node_capacity <= max_cap,
+                error_code::internal_error,
+                "index metadata node_capacity out of range");
+        require(meta.root != invalid_page_id && meta.root >= first_index_node_page,
+                error_code::internal_error,
+                "invalid index metadata root page");
+        require(meta.first_leaf != invalid_page_id && meta.first_leaf >= first_index_node_page,
+                error_code::internal_error,
+                "invalid index metadata first_leaf page");
+        require(meta.free_head == invalid_page_id || meta.free_head >= first_index_node_page,
+                error_code::internal_error,
+                "invalid index metadata free_head page");
+
+        p.fill(std::byte{0});
+        write_u32(p.data() + meta_magic_offset, index_meta_magic);
+        write_u32(p.data() + meta_version_offset, index_format_version);
+        write_u32(p.data() + meta_key_size_offset, meta.key_size);
+        write_u32(p.data() + meta_node_capacity_offset, meta.node_capacity);
+        write_u64(p.data() + meta_root_offset, meta.root);
+        write_u64(p.data() + meta_first_leaf_offset, meta.first_leaf);
+        write_u64(p.data() + meta_free_head_offset, meta.free_head);
+        write_u64(p.data() + meta_entry_count_offset, meta.entry_count);
+    }
+
+    index_meta decode_meta_page(const page& p, std::uint32_t expected_key_size, page_id num_pages)
+    {
+        require(expected_key_size > 0,
+                error_code::invalid_argument,
+                "expected index key_size must be positive");
+        const std::uint32_t max_cap = bplus_tree::natural_capacity(expected_key_size);
+
+        const std::uint32_t magic = read_u32(p.data() + meta_magic_offset);
+        const std::uint32_t version = read_u32(p.data() + meta_version_offset);
+        index_meta meta;
+        meta.key_size = read_u32(p.data() + meta_key_size_offset);
+        meta.node_capacity = read_u32(p.data() + meta_node_capacity_offset);
+        meta.root = read_u64(p.data() + meta_root_offset);
+        meta.first_leaf = read_u64(p.data() + meta_first_leaf_offset);
+        meta.free_head = read_u64(p.data() + meta_free_head_offset);
+        meta.entry_count = read_u64(p.data() + meta_entry_count_offset);
+
+        require(magic == index_meta_magic,
+                error_code::invalid_format,
+                "invalid index metadata magic");
+        require(version == index_format_version,
+                error_code::invalid_format,
+                "unsupported index format version");
+        require(meta.key_size == expected_key_size,
+                error_code::invalid_format,
+                "index metadata key_size does not match codec");
+        require(meta.node_capacity >= Inode_min_capacity && meta.node_capacity <= max_cap,
+                error_code::invalid_format,
+                "invalid index metadata node_capacity");
+        require(is_valid_node_page(meta.root, num_pages),
+                error_code::invalid_format,
+                "index metadata root page out of range");
+        require(is_valid_node_page(meta.first_leaf, num_pages),
+                error_code::invalid_format,
+                "index metadata first_leaf page out of range");
+        require(meta.free_head == invalid_page_id || is_valid_node_page(meta.free_head, num_pages),
+                error_code::invalid_format,
+                "index metadata free_head page out of range");
+        require_zero_bytes(p, index_meta_header_bytes, page_size);
+
+        return meta;
+    }
+
+    void encode_node_page(page& p, const Inode& node, const row_codec& codec, std::uint32_t node_capacity)
+    {
+        const std::uint32_t key_size = codec.record_size();
+        const std::size_t entry_stride = static_cast<std::size_t>(key_size) + index_entry_overhead_bytes;
+
+        require(node.is_leaf() || node.is_internal() || node.is_free(),
+                error_code::internal_error,
+                "invalid index node kind");
+        require(node.entries.size() <= node_capacity,
+                error_code::internal_error,
+                "index node entry count exceeds node_capacity");
+        require(index_node_header_bytes + node.entries.size() * entry_stride <= page_size,
+                error_code::internal_error,
+                "index node entries exceed page size");
+        require(node.parent == invalid_page_id || node.parent >= first_index_node_page,
+                error_code::internal_error,
+                "invalid index node parent page");
+
+        if(node.is_free())
+        {
+            require(node.entries.empty() &&
+                    node.parent == invalid_page_id &&
+                    node.previous == invalid_page_id &&
+                    (node.next == invalid_page_id || node.next >= first_index_node_page),
+                    error_code::internal_error,
+                    "invalid free index node header");
+        }
+        else if(node.is_internal())
+        {
+            require(node.previous == invalid_page_id && node.next == invalid_page_id,
+                    error_code::internal_error,
+                    "internal index node must not have sibling links");
+        }
+        else
+        {
+            require((node.previous == invalid_page_id || node.previous >= first_index_node_page) &&
+                    (node.next == invalid_page_id || node.next >= first_index_node_page),
+                    error_code::internal_error,
+                    "invalid leaf index node sibling links");
+        }
+
+        // Validate and encode all entries before mutating the destination page.
+        std::vector<record_bytes> encoded_keys;
+        encoded_keys.reserve(node.entries.size());
+        for(std::size_t i = 0; i < node.entries.size(); ++i)
+        {
+            const Inode_entry& entry = node.entries[i];
+            require(!entry.key.empty(), error_code::internal_error, "empty index entry key");
+            for(const value& v : entry.key)
+                valid_value(v);
+
+            record_bytes encoded = codec.encode(entry.key);
+            require(encoded.size() == key_size,
+                    error_code::internal_error,
+                    "encoded index key size mismatch");
+            require(is_valid_rid_shape(entry.id),
+                    error_code::internal_error,
+                    "invalid index entry rid");
+
+            if(node.is_leaf())
+            {
+                require(entry.child == invalid_page_id,
+                        error_code::internal_error,
+                        "leaf index entry must have invalid child page");
+            }
+            else
+            {
+                require(entry.child != invalid_page_id && entry.child >= first_index_node_page,
+                        error_code::internal_error,
+                        "internal index entry must have valid child page");
+            }
+
+            if(i > 0)
+            {
+                const Inode_entry& prev = node.entries[i - 1];
+                require(compare_physical_key(prev.key, prev.id, entry.key, entry.id) < 0,
+                        error_code::internal_error,
+                        "index node entries must be strictly ordered");
+            }
+
+            encoded_keys.push_back(std::move(encoded));
+        }
+
+        p.fill(std::byte{0});
+        write_u32(p.data() + node_magic_offset, index_node_magic);
+        write_u32(p.data() + node_kind_offset, static_cast<std::uint32_t>(node.kind));
+        write_u32(p.data() + node_count_offset, static_cast<std::uint32_t>(node.entries.size()));
+        write_u64(p.data() + node_parent_offset, node.parent);
+        write_u64(p.data() + node_previous_offset, node.previous);
+        write_u64(p.data() + node_next_offset, node.next);
+
+        for(std::size_t i = 0; i < node.entries.size(); ++i)
+        {
+            const std::size_t off = index_node_header_bytes + i * entry_stride;
+            std::memcpy(p.data() + off, encoded_keys[i].data(), key_size);
+            write_u64(p.data() + off + key_size, node.entries[i].id.pid);
+            write_u32(p.data() + off + key_size + 8, node.entries[i].id.sid);
+            write_u64(p.data() + off + key_size + 12, node.entries[i].child);
+        }
+    }
+
+    Inode decode_node_page(const page& p, const row_codec& codec,
+                           std::uint32_t node_capacity, page_id num_pages)
+    {
+        const std::uint32_t key_size = codec.record_size();
+        const std::size_t entry_stride = static_cast<std::size_t>(key_size) + index_entry_overhead_bytes;
+
+        const std::uint32_t magic = read_u32(p.data() + node_magic_offset);
+        const std::uint32_t raw_kind = read_u32(p.data() + node_kind_offset);
+        const std::uint32_t count = read_u32(p.data() + node_count_offset);
+        require(magic == index_node_magic,
+                error_code::invalid_format,
+                "invalid index node magic");
+        require(raw_kind == static_cast<std::uint32_t>(Inode_type::leaf) ||
+                raw_kind == static_cast<std::uint32_t>(Inode_type::internal) ||
+                raw_kind == static_cast<std::uint32_t>(Inode_type::free),
+                error_code::invalid_format,
+                "invalid index node kind");
+        require(count <= node_capacity,
+                error_code::invalid_format,
+                "index node entry count exceeds node_capacity");
+        require(index_node_header_bytes + static_cast<std::size_t>(count) * entry_stride <= page_size,
+                error_code::invalid_format,
+                "index node entries exceed page size");
+        require_zero_bytes(p, node_reserved1_offset, node_parent_offset);
+
+        Inode node;
+        node.kind = static_cast<Inode_type>(raw_kind);
+        node.parent = read_u64(p.data() + node_parent_offset);
+        node.previous = read_u64(p.data() + node_previous_offset);
+        node.next = read_u64(p.data() + node_next_offset);
+        require_zero_bytes(p, node_reserved2_offset, index_node_header_bytes);
+
+        require(node.parent == invalid_page_id || is_valid_node_page(node.parent, num_pages),
+                error_code::invalid_format,
+                "index node parent page out of range");
+
+        if(node.is_free())
+        {
+            require(count == 0 &&
+                    node.parent == invalid_page_id &&
+                    node.previous == invalid_page_id &&
+                    (node.next == invalid_page_id || is_valid_node_page(node.next, num_pages)),
+                    error_code::invalid_format,
+                    "corrupt free index node header");
+        }
+        else if(node.is_internal())
+        {
+            require(node.previous == invalid_page_id && node.next == invalid_page_id,
+                    error_code::invalid_format,
+                    "internal index node has sibling links");
+        }
+        else
+        {
+            require((node.previous == invalid_page_id || is_valid_node_page(node.previous, num_pages)) &&
+                    (node.next == invalid_page_id || is_valid_node_page(node.next, num_pages)),
+                    error_code::invalid_format,
+                    "leaf index node sibling link out of range");
+        }
+
+        const std::size_t used_bytes = index_node_header_bytes + static_cast<std::size_t>(count) * entry_stride;
+        require_zero_bytes(p, used_bytes, page_size);
+
+        node.entries.reserve(count);
+        record_bytes key_bytes(key_size);
+        for(std::size_t i = 0; i < count; ++i)
+        {
+            const std::size_t off = index_node_header_bytes + i * entry_stride;
+            std::memcpy(key_bytes.data(), p.data() + off, key_size);
+
+            Inode_entry entry;
+            entry.key = codec.decode(key_bytes);
+            require_stored_key_valid(entry.key);
+
+            entry.id.pid = read_u64(p.data() + off + key_size);
+            entry.id.sid = read_u32(p.data() + off + key_size + 8);
+            require(is_valid_rid_shape(entry.id),
+                    error_code::invalid_format,
+                    "corrupt rid in index node entry");
+
+            entry.child = read_u64(p.data() + off + key_size + 12);
+            if(node.is_leaf())
+            {
+                require(entry.child == invalid_page_id,
+                        error_code::invalid_format,
+                        "leaf entry has non-invalid child page");
+            }
+            else
+            {
+                require(is_valid_node_page(entry.child, num_pages),
+                        error_code::invalid_format,
+                        "internal entry child page out of range");
+            }
+
+            if(i > 0)
+            {
+                const Inode_entry& prev = node.entries.back();
+                require(compare_physical_key(prev.key, prev.id, entry.key, entry.id) < 0,
+                        error_code::invalid_format,
+                        "index node entries are not strictly ordered");
+            }
+
+            node.entries.push_back(std::move(entry));
+        }
+
+        return node;
+    }
+
+}
+
+
+
+
+
+
 
 namespace db
 {
@@ -22,45 +511,8 @@ namespace db
              refresh_max_key() whenever a non-root node's last entry changes.
           3. Nodes live on disk pages (IBN1). Every structural operation decodes
              affected pages into in-memory index_node structs (analogous to BTNode),
-             mutates their std::vector<index_node_entry> cleanly, and writes them
+             mutates their std::vector<Inode_entry> cleanly, and writes them
              back through short-lived buffer-pool page_guards.
-*/
-
-
-/*
-    HELPERS : KEY COMPARISON AND RANGE MATCHING
-    docs:
-        Provide total ordering over non-NULL index values, composite user keys
-        and physical (user_key, RID) entries, plus range boundary predicates.
-        Key types follow row_codec (INT, FLOAT, VARCHAR); stored index entries
-        never contain SQL NULL (catalog omits NULL keys under skip_nulls).
-
-    functions:
-        compare_index_value  : Compare two non-NULL values of matching type.
-                               INT uses signed int32 order, FLOAT uses finite
-                               double order (-0.0 == +0.0), VARCHAR uses byte
-                               lexicographical order. Never use raw little-endian
-                               memcmp on integers or floats.
-        compare_index_key    : Compare two equal-arity composite keys element by
-                               element from column 0 upward.
-        compare_physical_key : Compare user keys first; break ties by RID page_id,
-                               then RID slot_id. Allows duplicate user keys with
-                               distinct RIDs while keeping physical entries unique.
-
-    range rules:
-        index_range specifies equality_prefix (length P <= K) and optional lower
-        and upper bounds (each with inclusive flag) on component P when P < K.
-        Never rewrite open bounds (x > v) as (x >= v + 1): INT max overflows and
-        composite/non-integer keys have no uniform successor operation.
-        An inverted or contradictory range (e.g. lower > upper, or lower == upper
-        with either bound exclusive) is valid and yields an empty cursor.
-        Validate every bound value against non-NULL and column type before scanning.
-
-    errors:
-        NULL key/bound value, NaN/Inf float, mismatched value alternatives or
-        mismatched key arity -> invalid_argument or type_mismatch before I/O.
-        Invalid RID shape (pid < first_record_data_page or invalid_page_id /
-        invalid_slot_id) -> invalid_rid before accessing tree pages.
 */
 
 
@@ -71,9 +523,9 @@ namespace db
         so callers manipulate entries with std::vector instead of raw byte offsets.
 
     methods:
-        is_leaf     : kind == index_node_kind::leaf.
-        is_internal : kind == index_node_kind::internal.
-        is_free     : kind == index_node_kind::free.
+        is_leaf     : kind == Inode_type::leaf.
+        is_internal : kind == Inode_type::internal.
+        is_free     : kind == Inode_type::free.
         lower_bound : Binary search entries for the first rank r in [0, entries.size()]
                       such that compare_physical_key(entries[r], (key, id)) >= 0.
                       In internal nodes, if r == entries.size(), descend to the last
@@ -84,6 +536,54 @@ namespace db
     errors:
         lower_bound assumes entries have already been validated; find_child is noexcept.
 */
+
+
+[[nodiscard]] bool Inode::is_leaf() const noexcept
+{
+	return this->kind == Inode_type::leaf;
+}
+
+[[nodiscard]] bool Inode::is_internal() const noexcept
+{
+	return this->kind == Inode_type::internal;
+}
+
+[[nodiscard]] bool Inode::is_free() const noexcept
+{
+	return this->kind == Inode_type::free;
+}
+
+
+[[nodiscard]] std::size_t Inode::lower_bound(const index_key& key, rid id) const
+{
+	std::size_t lo = 0;
+	std::size_t hi = this->entries.size();
+
+	while(lo < hi)
+	{
+		std::size_t mid = lo + (hi - lo) / 2;
+		if(compare_physical_key(entries[mid].key,entries[mid].id,key,id) < 0)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+
+	return lo;
+}
+
+
+[[nodiscard]] std::size_t Inode::find_child(page_id child_pid) const noexcept
+{
+	decltype(auto) it = std::find_if(entries.begin(),entries.end(),[&](const Inode_entry & inode_entry){
+		return inode_entry.child == child_pid;
+	});
+
+	if(it == entries.end())
+		return entries.size();
+	
+	return it - entries.begin();
+}
+
 
 
 /*
@@ -179,6 +679,7 @@ namespace db
 */
 
 
+
 /*
     CLASS : BPLUS TREE — LIFECYCLE AND PAGE IO
     docs:
@@ -187,9 +688,9 @@ namespace db
 
     capacity:
         natural_capacity(key_size) = floor((page_size - 48) / (key_size + 20)).
-        Reject key_size == 0 or natural_capacity < min_index_node_capacity (4).
+        Reject key_size == 0 or natural_capacity < Inode_min_capacity (4).
         Optional test override node_capacity must satisfy:
-            min_index_node_capacity <= node_capacity <= natural_capacity(key_size).
+            Inode_min_capacity <= node_capacity <= natural_capacity(key_size).
         min_entries() = (node_capacity_ + 1) / 2  (i.e. ceil(M / 2)).
         Empty tree retains one empty root leaf (root == first_leaf == page 2).
         An internal root must always have at least 2 children; shrink when 1 remains.
@@ -240,6 +741,28 @@ namespace db
         tree does not promise rollback and rejects further operations until close().
 */
 
+[[nodiscard]] std::uint32_t bplus_tree::natural_capacity(std::uint32_t key_size)
+{
+	require(key_size != 0,error_code::invalid_argument,"invalid key size");
+	
+	std::size_t entry_bytes = (std::size_t)key_size + index_entry_overhead_bytes;
+	std::size_t cap = (page_size - index_node_header_bytes) / entry_bytes;
+
+	require(cap >= Inode_min_capacity,error_code::value_out_of_range,"index node id underflow");
+
+	return (std::uint32_t)cap;
+}
+
+
+uint32_t bplus_tree::min_entries() const noexcept
+{
+	return (node_capacity_ + 1u)/2u;
+}
+
+
+
+
+
 
 /*
     CLASS : BPLUS TREE — SEARCH AND RANGE SCAN (Deng BTree::search analogue)
@@ -274,6 +797,7 @@ namespace db
         cursor. Corrupt pages or I/O failures always throw; never mask them as
         absent keys or empty scan results.
 */
+
 
 
 /*
@@ -341,6 +865,7 @@ namespace db
         Validation errors leave the tree unchanged.
         Any failure after physical writes begin marks state_ = failed and propagates.
 */
+
 
 
 /*
@@ -431,6 +956,7 @@ namespace db
 */
 
 
+
 /*
     CLASS : BPLUS TREE — TREE VALIDATOR
     docs:
@@ -463,5 +989,6 @@ namespace db
         Any invariant violation -> invalid_format.
         Underlying I/O errors propagate directly.
 */
+
 
 } // namespace db

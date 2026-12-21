@@ -145,6 +145,7 @@ public:
     explicit row_codec(std::vector<column_spec> columns);
 
     std::uint32_t record_size() const noexcept;
+    const std::vector<column_spec>& columns() const noexcept;
 
     record_bytes encode(const row& values) const;
 

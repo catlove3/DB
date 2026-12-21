@@ -1040,6 +1040,11 @@ std::uint32_t row_codec::record_size() const noexcept
     return record_size_;
 }
 
+const std::vector<column_spec>& row_codec::columns() const noexcept
+{
+    return columns_;
+}
+
 
 
 record_bytes row_codec::encode(const row& values) const

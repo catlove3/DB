@@ -31,7 +31,7 @@ constexpr std::size_t index_node_header_bytes = 48;
 // Per-entry fixed overhead: 12-byte RID (u64 page_id + u32 slot_id) + 8-byte child page_id.
 constexpr std::size_t index_entry_overhead_bytes = 20;
 // Natural or explicitly configured node capacity below 4 is rejected on initialization.
-constexpr std::uint32_t min_index_node_capacity = 4;
+constexpr std::uint32_t Inode_min_capacity = 4;
 
 // ---------- Keys, bounds, ranges, items and options ----------
 
@@ -66,16 +66,10 @@ struct bplus_tree_options
     std::optional<std::uint32_t> node_capacity;
 };
 
-// Total ordering over non-NULL index values, composite keys and physical (key, RID) pairs.
-// Return negative if left < right, zero if equal, positive if left > right.
-[[nodiscard]] int compare_index_value(const value& left, const value& right);
-[[nodiscard]] int compare_index_key(const index_key& left, const index_key& right);
-[[nodiscard]] int compare_physical_key(const index_key& left_key, rid left_rid,
-                                       const index_key& right_key, rid right_rid);
 
 // ---------- Decoded metadata and in-memory node model (BTNode-style) ----------
 
-enum class index_node_kind : std::uint32_t
+enum class Inode_type : std::uint32_t
 {
     leaf = 1,
     internal = 2,
@@ -92,7 +86,7 @@ struct index_meta
     std::uint64_t entry_count = 0;
 };
 
-struct index_node_entry
+struct Inode_entry
 {
     index_key key;
     rid id;
@@ -103,15 +97,15 @@ struct index_node_entry
 // In-memory decoded page analogous to Deng Junhui's BTNode:
 // pages are decoded into this struct, mutated with vector operations (allowing
 // a temporary capacity+1 entry during overflow before splitting), then written back.
-struct index_node
+struct Inode
 {
-    index_node_kind kind = index_node_kind::leaf;
+    Inode_type kind = Inode_type::leaf;
     page_id parent = invalid_page_id;
     page_id previous = invalid_page_id;
     page_id next = invalid_page_id;
     // Sorted strictly increasing by (key, id).
     // Internal nodes store one (max_physical_key_of_child, child_page) per child.
-    std::vector<index_node_entry> entries;
+    std::vector<Inode_entry> entries;
 
     [[nodiscard]] bool is_leaf() const noexcept;
     [[nodiscard]] bool is_internal() const noexcept;
@@ -144,6 +138,7 @@ private:
     page_id next_leaf_ = invalid_page_id;
     std::vector<index_item> leaf_items_;
     std::size_t leaf_index_ = 0;
+    std::size_t visited_leaves_ = 0;
     cursor_state state_ = cursor_state::closed;
 
     index_cursor(const bplus_tree& tree, index_range range,
@@ -200,9 +195,9 @@ private:
     // Low-level page I/O and free-page management (short-lived page_guards only).
     index_meta read_meta() const;
     void write_meta(const index_meta& meta);
-    index_node read_node(page_id pid) const;
-    void write_node(page_id pid, const index_node& node);
-    void adopt_children(page_id parent_pid, const std::vector<index_node_entry>& entries);
+    Inode read_node(page_id pid) const;
+    void write_node(page_id pid, const Inode& node);
+    void adopt_children(page_id parent_pid, const std::vector<Inode_entry>& entries);
     page_id allocate_node_page(index_meta& meta);
     void recycle_node_page(index_meta& meta, page_id pid);
 
@@ -210,13 +205,13 @@ private:
     // Descend from meta.root to the leaf that covers (key, id).
     page_id find_leaf(const index_meta& meta, const index_key& key, rid id) const;
     // Walk up via parent pointers whenever a non-root node's last entry changes.
-    void refresh_max_key(page_id child_pid, const index_node_entry& new_max);
+    void refresh_max_key(page_id child_pid, const Inode_entry& new_max);
 
     // Deng-style rebalancing after insertion (analogous to BTree::solveOverflow):
     // split node pid (which holds capacity+1 entries in memory) into left/right,
     // link siblings or re-parent children, attach right into parent, and repeat
     // upward if parent overflows (or create a new root when old root splits).
-    void solve_overflow(index_meta& meta, page_id pid, index_node overflowed);
+    void solve_overflow(index_meta& meta, page_id pid, Inode overflowed);
 
     // Deng-style rebalancing after erasure (analogous to BTree::solveUnderflow):
     // dispatch Case 1 (borrow left) -> Case 2 (borrow right) -> Case 3 (merge),
@@ -224,16 +219,16 @@ private:
     void solve_underflow(index_meta& meta, page_id pid);
 
     // The three concrete rebalancing primitives called by solve_underflow.
-    void borrow_from_left(page_id parent_pid, index_node& parent,
-                          std::size_t child_rank, page_id left_pid, index_node& left,
-                          page_id curr_pid, index_node& curr);
-    void borrow_from_right(page_id parent_pid, index_node& parent,
-                           std::size_t child_rank, page_id curr_pid, index_node& curr,
-                           page_id right_pid, index_node& right);
+    void borrow_from_left(page_id parent_pid, Inode& parent,
+                          std::size_t child_rank, page_id left_pid, Inode& left,
+                          page_id curr_pid, Inode& curr);
+    void borrow_from_right(page_id parent_pid, Inode& parent,
+                           std::size_t child_rank, page_id curr_pid, Inode& curr,
+                           page_id right_pid, Inode& right);
     // Always keep left_pid and recycle right_pid so first_leaf is never removed.
-    void merge_siblings(index_meta& meta, page_id parent_pid, index_node& parent,
-                        std::size_t left_rank, page_id left_pid, index_node& left,
-                        page_id right_pid, index_node& right);
+    void merge_siblings(index_meta& meta, page_id parent_pid, Inode& parent,
+                        std::size_t left_rank, page_id left_pid, Inode& left,
+                        page_id right_pid, Inode& right);
 
 public:
     // Compute floor((page_size - 48) / (key_size + 20)); reject capacities below 4.
