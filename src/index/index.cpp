@@ -6,7 +6,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <string>
+#include <unordered_set>
 #include <utility>
 
 namespace
@@ -1884,6 +1886,248 @@ void bplus_tree::insert(const index_key& key, rid id)
         propagate without claiming rollback.
 */
 
+void bplus_tree::borrow_from_left(page_id parent_pid, Inode& parent,
+                                  std::size_t child_rank, page_id left_pid, Inode& left,
+                                  page_id curr_pid, Inode& curr)
+{
+    Inode_entry moved = std::move(left.entries.back());
+    left.entries.pop_back();
+    curr.entries.insert(curr.entries.begin(), std::move(moved));
+
+    if(curr.is_internal())
+    {
+        Inode child = read_node(curr.entries.front().child);
+        require(!child.is_free() && child.parent == left_pid,
+                error_code::invalid_format,
+                "borrowed child parent mismatch during left borrow");
+        child.parent = curr_pid;
+        write_node(curr.entries.front().child, child);
+    }
+
+    parent.entries[child_rank - 1].key = left.entries.back().key;
+    parent.entries[child_rank - 1].id = left.entries.back().id;
+    parent.entries[child_rank - 1].child = left_pid;
+
+    parent.entries[child_rank].key = curr.entries.back().key;
+    parent.entries[child_rank].id = curr.entries.back().id;
+    parent.entries[child_rank].child = curr_pid;
+
+    write_node(left_pid, left);
+    write_node(curr_pid, curr);
+    write_node(parent_pid, parent);
+}
+
+void bplus_tree::borrow_from_right(page_id parent_pid, Inode& parent,
+                                   std::size_t child_rank, page_id curr_pid, Inode& curr,
+                                   page_id right_pid, Inode& right)
+{
+    Inode_entry moved = std::move(right.entries.front());
+    right.entries.erase(right.entries.begin());
+    curr.entries.push_back(std::move(moved));
+
+    if(curr.is_internal())
+    {
+        Inode child = read_node(curr.entries.back().child);
+        require(!child.is_free() && child.parent == right_pid,
+                error_code::invalid_format,
+                "borrowed child parent mismatch during right borrow");
+        child.parent = curr_pid;
+        write_node(curr.entries.back().child, child);
+    }
+
+    parent.entries[child_rank].key = curr.entries.back().key;
+    parent.entries[child_rank].id = curr.entries.back().id;
+    parent.entries[child_rank].child = curr_pid;
+
+    parent.entries[child_rank + 1].key = right.entries.back().key;
+    parent.entries[child_rank + 1].id = right.entries.back().id;
+    parent.entries[child_rank + 1].child = right_pid;
+
+    write_node(curr_pid, curr);
+    write_node(right_pid, right);
+    write_node(parent_pid, parent);
+}
+
+void bplus_tree::merge_siblings(index_meta& meta, page_id parent_pid, Inode& parent,
+                                std::size_t left_rank, page_id left_pid, Inode& left,
+                                page_id right_pid, Inode& right)
+{
+    const std::size_t old_left_size = left.entries.size();
+    left.entries.reserve(old_left_size + right.entries.size());
+    for(Inode_entry& entry : right.entries)
+        left.entries.push_back(std::move(entry));
+    right.entries.clear();
+
+    if(left.is_leaf())
+    {
+        left.next = right.next;
+        if(right.next != invalid_page_id)
+        {
+            Inode next_leaf = read_node(right.next);
+            require(next_leaf.is_leaf() && next_leaf.previous == right_pid,
+                    error_code::invalid_format,
+                    "broken leaf previous link during merge");
+            next_leaf.previous = left_pid;
+            write_node(right.next, next_leaf);
+        }
+    }
+    else
+    {
+        for(std::size_t i = old_left_size; i < left.entries.size(); ++i)
+        {
+            const page_id child_pid = left.entries[i].child;
+            Inode child = read_node(child_pid);
+            require(!child.is_free() && child.parent == right_pid,
+                    error_code::invalid_format,
+                    "merged child parent mismatch");
+            child.parent = left_pid;
+            write_node(child_pid, child);
+        }
+    }
+
+    write_node(left_pid, left);
+    recycle_node_page(meta, right_pid);
+
+    parent.entries[left_rank].key = left.entries.back().key;
+    parent.entries[left_rank].id = left.entries.back().id;
+    parent.entries[left_rank].child = left_pid;
+    parent.entries.erase(parent.entries.begin() + static_cast<std::ptrdiff_t>(left_rank + 1));
+    write_node(parent_pid, parent);
+
+    if(parent.parent != invalid_page_id && left_rank + 1 == parent.entries.size())
+        refresh_max_key(parent_pid, parent.entries.back());
+}
+
+void bplus_tree::solve_underflow(index_meta& meta, page_id pid)
+{
+    while(true)
+    {
+        Inode curr = read_node(pid);
+        if(curr.parent == invalid_page_id)
+        {
+            if(curr.is_internal() && curr.entries.size() == 1)
+            {
+                const page_id sole_child_pid = curr.entries[0].child;
+                Inode sole_child = read_node(sole_child_pid);
+                require(!sole_child.is_free() && sole_child.parent == pid,
+                        error_code::invalid_format,
+                        "root shrinkage child parent mismatch");
+                sole_child.parent = invalid_page_id;
+                write_node(sole_child_pid, sole_child);
+                meta.root = sole_child_pid;
+                recycle_node_page(meta, pid);
+            }
+            return;
+        }
+
+        if(curr.entries.size() >= min_entries())
+            return;
+
+        const page_id parent_pid = curr.parent;
+        Inode parent = read_node(parent_pid);
+        require(parent.is_internal(),
+                error_code::invalid_format,
+                "underflowing node parent is not internal");
+        const std::size_t r = parent.find_child(pid);
+        require(r < parent.entries.size(),
+                error_code::invalid_format,
+                "underflowing node missing from parent entries");
+
+        // Case 1: borrow from left sibling under the same parent.
+        page_id left_pid = invalid_page_id;
+        Inode left;
+        if(r > 0)
+        {
+            left_pid = parent.entries[r - 1].child;
+            left = read_node(left_pid);
+            require(left.kind == curr.kind && left.parent == parent_pid,
+                    error_code::invalid_format,
+                    "left sibling metadata mismatch");
+            if(left.entries.size() > min_entries())
+            {
+                borrow_from_left(parent_pid, parent, r, left_pid, left, pid, curr);
+                return;
+            }
+        }
+
+        // Case 2: borrow from right sibling under the same parent.
+        page_id right_pid = invalid_page_id;
+        Inode right;
+        if(r + 1 < parent.entries.size())
+        {
+            right_pid = parent.entries[r + 1].child;
+            right = read_node(right_pid);
+            require(right.kind == curr.kind && right.parent == parent_pid,
+                    error_code::invalid_format,
+                    "right sibling metadata mismatch");
+            if(right.entries.size() > min_entries())
+            {
+                borrow_from_right(parent_pid, parent, r, pid, curr, right_pid, right);
+                return;
+            }
+        }
+
+        // Case 3: merge with an adjacent sibling (always keep left, recycle right).
+        if(r > 0)
+        {
+            merge_siblings(meta, parent_pid, parent, r - 1, left_pid, left, pid, curr);
+        }
+        else
+        {
+            require(r + 1 < parent.entries.size(),
+                    error_code::invalid_format,
+                    "internal parent has no sibling for merge");
+            merge_siblings(meta, parent_pid, parent, r, pid, curr, right_pid, right);
+        }
+
+        pid = parent_pid;
+    }
+}
+
+bool bplus_tree::erase(const index_key& key, rid id)
+{
+    require_ready(true);
+    validate_full_key(key, codec_);
+    valid_rid(id);
+
+    index_meta meta = read_meta();
+    const page_id leaf_pid = find_leaf(meta, key, id);
+    Inode leaf = read_node(leaf_pid);
+    const std::size_t r = leaf.lower_bound(key, id);
+    if(r == leaf.entries.size() ||
+       compare_physical_key(leaf.entries[r].key, leaf.entries[r].id, key, id) != 0)
+    {
+        return false;
+    }
+
+    require(meta.entry_count > 0,
+            error_code::invalid_format,
+            "index metadata entry_count is zero while erasing existing entry");
+
+    const bool removed_max = (r + 1 == leaf.entries.size());
+    leaf.entries.erase(leaf.entries.begin() + static_cast<std::ptrdiff_t>(r));
+
+    try
+    {
+        write_node(leaf_pid, leaf);
+        if(leaf.parent != invalid_page_id)
+        {
+            if(removed_max && !leaf.entries.empty())
+                refresh_max_key(leaf_pid, leaf.entries.back());
+            if(leaf.entries.size() < min_entries())
+                solve_underflow(meta, leaf_pid);
+        }
+
+        --meta.entry_count;
+        write_meta(meta);
+        return true;
+    }
+    catch(...)
+    {
+        state_ = tree_state::failed;
+        throw;
+    }
+}
 
 
 /*
@@ -1919,5 +2163,156 @@ void bplus_tree::insert(const index_key& key, rid id)
         Underlying I/O errors propagate directly.
 */
 
+void bplus_tree::check_tree() const
+{
+    require_ready(false);
+    const page_id num_pages = fm_.get_file(*fid_).get_num_pages();
+    require(num_pages >= first_index_node_page + 1,
+            error_code::invalid_format,
+            "index file truncated");
+    const index_meta meta = read_meta();
+
+    std::unordered_set<page_id> tree_pages;
+    std::vector<page_id> dfs_leaves;
+    std::optional<std::size_t> leaf_depth;
+    std::optional<Inode_entry> prev_leaf_entry;
+    std::uint64_t total_leaf_entries = 0;
+
+    std::function<std::optional<Inode_entry>(page_id, page_id, std::size_t)> verify_subtree =
+        [&](page_id pid, page_id expected_parent, std::size_t depth) -> std::optional<Inode_entry>
+    {
+        require(is_valid_node_page(pid, num_pages),
+                error_code::invalid_format,
+                "tree references out-of-range page");
+        require(tree_pages.insert(pid).second,
+                error_code::invalid_format,
+                "cycle or shared page in B+ tree");
+
+        const Inode node = read_node(pid);
+        require(!node.is_free(),
+                error_code::invalid_format,
+                "tree references free page");
+        require(node.parent == expected_parent,
+                error_code::invalid_format,
+                "node parent pointer mismatch");
+
+        if(node.is_leaf())
+        {
+            if(!leaf_depth.has_value())
+                leaf_depth = depth;
+            else
+                require(*leaf_depth == depth,
+                        error_code::invalid_format,
+                        "leaves are not at uniform depth");
+
+            if(expected_parent != invalid_page_id)
+            {
+                require(node.entries.size() >= min_entries(),
+                        error_code::invalid_format,
+                        "non-root leaf underflow");
+            }
+
+            for(const Inode_entry& entry : node.entries)
+            {
+                if(prev_leaf_entry.has_value())
+                {
+                    require(compare_physical_key(prev_leaf_entry->key, prev_leaf_entry->id,
+                                                 entry.key, entry.id) < 0,
+                            error_code::invalid_format,
+                            "leaf entries are not globally strictly increasing");
+                }
+                prev_leaf_entry = entry;
+            }
+
+            total_leaf_entries += node.entries.size();
+            dfs_leaves.push_back(pid);
+            if(node.entries.empty())
+                return std::nullopt;
+            return node.entries.back();
+        }
+
+        if(expected_parent == invalid_page_id)
+        {
+            require(node.entries.size() >= 2,
+                    error_code::invalid_format,
+                    "internal root must have at least two children");
+        }
+        else
+        {
+            require(node.entries.size() >= min_entries(),
+                    error_code::invalid_format,
+                    "non-root internal node underflow");
+        }
+
+        for(const Inode_entry& entry : node.entries)
+        {
+            const std::optional<Inode_entry> child_max = verify_subtree(entry.child, pid, depth + 1);
+            require(child_max.has_value(),
+                    error_code::invalid_format,
+                    "internal node points to empty leaf");
+            require(compare_physical_key(entry.key, entry.id,
+                                         child_max->key, child_max->id) == 0,
+                    error_code::invalid_format,
+                    "internal max physical key does not match child subtree max");
+        }
+
+        return node.entries.back();
+    };
+
+    (void)verify_subtree(meta.root, invalid_page_id, 0);
+    require(total_leaf_entries == meta.entry_count,
+            error_code::invalid_format,
+            "metadata entry_count does not match leaf total");
+    require(!dfs_leaves.empty() && dfs_leaves.front() == meta.first_leaf,
+            error_code::invalid_format,
+            "metadata first_leaf does not match leftmost DFS leaf");
+
+    // Verify doubly-linked leaf chain matches DFS leaf sequence exactly.
+    page_id curr_leaf = meta.first_leaf;
+    page_id prev_leaf = invalid_page_id;
+    std::size_t leaf_idx = 0;
+    while(curr_leaf != invalid_page_id)
+    {
+        require(leaf_idx < dfs_leaves.size() && curr_leaf == dfs_leaves[leaf_idx],
+                error_code::invalid_format,
+                "leaf chain does not match tree leaf order");
+        const Inode node = read_node(curr_leaf);
+        require(node.is_leaf() && node.previous == prev_leaf,
+                error_code::invalid_format,
+                "leaf chain previous link mismatch");
+        prev_leaf = curr_leaf;
+        curr_leaf = node.next;
+        ++leaf_idx;
+    }
+    require(leaf_idx == dfs_leaves.size(),
+            error_code::invalid_format,
+            "leaf chain ended before visiting all leaves");
+
+    // Verify free list is cycle-free, disjoint from tree_pages, and contains only free nodes.
+    std::unordered_set<page_id> free_pages;
+    page_id curr_free = meta.free_head;
+    while(curr_free != invalid_page_id)
+    {
+        require(is_valid_node_page(curr_free, num_pages),
+                error_code::invalid_format,
+                "free list references out-of-range page");
+        require(tree_pages.count(curr_free) == 0,
+                error_code::invalid_format,
+                "page appears in both B+ tree and free list");
+        require(free_pages.insert(curr_free).second,
+                error_code::invalid_format,
+                "cycle detected in index free list");
+        const Inode node = read_node(curr_free);
+        require(node.is_free(),
+                error_code::invalid_format,
+                "non-free page found in index free list");
+        curr_free = node.next;
+    }
+
+    const std::size_t expected_node_pages = static_cast<std::size_t>(num_pages - first_index_node_page);
+    require(tree_pages.size() + free_pages.size() == expected_node_pages,
+            error_code::invalid_format,
+            "orphaned page detected in index file");
+}
 
 } // namespace db
