@@ -85,6 +85,14 @@ row_codec composite_int_varchar_codec()
     });
 }
 
+row_codec float_int_codec()
+{
+    return row_codec({
+        column_spec{data_type::FLOAT, 0, false},
+        column_spec{data_type::INT, 0, false}
+    });
+}
+
 rid make_rid(page_id pid, slot_id sid)
 {
     rid id;
@@ -365,6 +373,325 @@ void test_small_capacity_oracle(temp_dir& tmp, std::uint32_t capacity)
     CHECK(fs::file_size(p) == size_after_drain);
 }
 
+void test_int_extremes_and_ranges(temp_dir& tmp)
+{
+    file_manager fm;
+    buffer_pool_manager bpm(fm, 6);
+    const fs::path p = tmp.path / "extremes.idx";
+    const row_codec codec = int_codec();
+    bplus_tree::initialize(fm, bpm, p, codec, bplus_tree_options{4});
+
+    bplus_tree tree(fm, bpm, p, codec);
+    const std::int32_t imin = std::numeric_limits<std::int32_t>::min();
+    const std::int32_t imax = std::numeric_limits<std::int32_t>::max();
+    const std::vector<std::int32_t> keys = {imin, imin + 1, -1, 0, 1, 3, 5, 7, imax - 1, imax};
+    for(std::int32_t k : keys)
+    {
+        tree.insert({k}, make_rid(2, 0));
+        tree.insert({k}, make_rid(2, 1));
+    }
+    tree.check_tree();
+
+    // (3, 7] -> 5, 7 (two RIDs each)
+    {
+        index_range r;
+        r.lower = index_bound{std::int32_t{3}, false};
+        r.upper = index_bound{std::int32_t{7}, true};
+        const auto res = scan_all_int(tree, r);
+        CHECK(res.size() == 4);
+        CHECK(std::get<0>(res[0]) == 5 && std::get<2>(res[0]) == 0);
+        CHECK(std::get<0>(res[1]) == 5 && std::get<2>(res[1]) == 1);
+        CHECK(std::get<0>(res[2]) == 7 && std::get<2>(res[2]) == 0);
+        CHECK(std::get<0>(res[3]) == 7 && std::get<2>(res[3]) == 1);
+    }
+
+    // (INT_MAX, +inf) -> empty without overflow
+    {
+        index_range r;
+        r.lower = index_bound{imax, false};
+        CHECK(scan_all_int(tree, r).empty());
+    }
+
+    // (-inf, INT_MIN) -> empty without overflow
+    {
+        index_range r;
+        r.upper = index_bound{imin, false};
+        CHECK(scan_all_int(tree, r).empty());
+    }
+
+    // [INT_MIN, INT_MIN] -> 2 entries
+    {
+        index_range r;
+        r.lower = index_bound{imin, true};
+        r.upper = index_bound{imin, true};
+        const auto res = scan_all_int(tree, r);
+        CHECK(res.size() == 2);
+        CHECK(std::get<0>(res[0]) == imin);
+    }
+
+    // Contradictory ranges -> empty
+    {
+        index_range r1;
+        r1.lower = index_bound{std::int32_t{7}, true};
+        r1.upper = index_bound{std::int32_t{3}, true};
+        CHECK(scan_all_int(tree, r1).empty());
+
+        index_range r2;
+        r2.lower = index_bound{std::int32_t{5}, false};
+        r2.upper = index_bound{std::int32_t{5}, true};
+        CHECK(scan_all_int(tree, r2).empty());
+    }
+
+    tree.close();
+}
+
+void test_composite_and_float_keys(temp_dir& tmp)
+{
+    file_manager fm;
+    buffer_pool_manager bpm(fm, 6);
+
+    // Composite (INT, VARCHAR(16))
+    {
+        const fs::path p = tmp.path / "comp.idx";
+        const row_codec codec = composite_int_varchar_codec();
+        bplus_tree::initialize(fm, bpm, p, codec, bplus_tree_options{4});
+        bplus_tree tree(fm, bpm, p, codec);
+
+        // Validate bad range errors even on empty tree.
+        expect_error(error_code::invalid_argument, [&] {
+            index_range bad;
+            bad.equality_prefix = {std::int32_t{1}, std::string("a"), std::int32_t{2}};
+            (void)tree.scan(bad);
+        });
+        expect_error(error_code::invalid_argument, [&] {
+            index_range bad;
+            bad.equality_prefix = {std::int32_t{1}, std::string("a")};
+            bad.lower = index_bound{std::int32_t{0}, true};
+            (void)tree.scan(bad);
+        });
+        expect_error(error_code::type_mismatch, [&] {
+            index_range bad;
+            bad.equality_prefix = {std::int32_t{1}};
+            bad.lower = index_bound{std::int32_t{9}, true};
+            (void)tree.scan(bad);
+        });
+
+        const std::vector<std::pair<std::int32_t, std::string>> rows = {
+            {1, ""}, {1, "alpha"}, {1, "beta"}, {1, "gamma"},
+            {2, "alpha"}, {2, "delta"}, {2, "omega"},
+            {3, "aaa"}, {3, "zzz"}
+        };
+        for(std::size_t i = 0; i < rows.size(); ++i)
+        {
+            tree.insert({rows[i].first, rows[i].second},
+                        make_rid(2, static_cast<slot_id>(i)));
+        }
+        tree.check_tree();
+
+        // Prefix {1} with ("alpha", "gamma"] -> "beta", "gamma"
+        index_range r;
+        r.equality_prefix = {std::int32_t{1}};
+        r.lower = index_bound{std::string("alpha"), false};
+        r.upper = index_bound{std::string("gamma"), true};
+        index_cursor cur = tree.scan(r);
+        std::vector<std::string> got;
+        while(std::optional<index_item> item = cur.next())
+        {
+            CHECK(std::get<std::int32_t>(item->key[0]) == 1);
+            got.push_back(std::get<std::string>(item->key[1]));
+        }
+        CHECK(got.size() == 2 && got[0] == "beta" && got[1] == "gamma");
+        tree.close();
+    }
+
+    // Float + Int (-0.0 == +0.0, NaN/Inf rejected)
+    {
+        const fs::path p = tmp.path / "float.idx";
+        const row_codec codec = float_int_codec();
+        bplus_tree::initialize(fm, bpm, p, codec, bplus_tree_options{4});
+        bplus_tree tree(fm, bpm, p, codec);
+
+        expect_error(error_code::value_out_of_range, [&] {
+            tree.insert({std::numeric_limits<double>::quiet_NaN(), std::int32_t{1}}, make_rid(2, 0));
+        });
+        expect_error(error_code::value_out_of_range, [&] {
+            tree.insert({std::numeric_limits<double>::infinity(), std::int32_t{1}}, make_rid(2, 0));
+        });
+
+        tree.insert({-0.0, std::int32_t{1}}, make_rid(2, 0));
+        // +0.0 equals -0.0 with same second key and same RID -> duplicate physical entry.
+        expect_error(error_code::internal_error, [&] {
+            tree.insert({+0.0, std::int32_t{1}}, make_rid(2, 0));
+        });
+        CHECK(tree.contains({+0.0, std::int32_t{1}}, make_rid(2, 0)));
+        tree.check_tree();
+        tree.close();
+    }
+}
+
+void test_reopen_persistence(temp_dir& tmp)
+{
+    const fs::path p = tmp.path / "reopen.idx";
+    const row_codec codec = int_codec();
+    std::set<int_entry> oracle;
+
+    {
+        file_manager fm;
+        buffer_pool_manager bpm(fm, 5);
+        bplus_tree::initialize(fm, bpm, p, codec, bplus_tree_options{4});
+        bplus_tree tree(fm, bpm, p, codec);
+        for(std::int32_t k = 0; k < 50; ++k)
+        {
+            const rid id = make_rid(2, static_cast<slot_id>(k));
+            tree.insert({k * 3 - 50}, id);
+            oracle.emplace(k * 3 - 50, id.pid, id.sid);
+        }
+        for(std::int32_t k = 0; k < 20; ++k)
+        {
+            const rid id = make_rid(2, static_cast<slot_id>(k * 2));
+            const std::int32_t key = (k * 2) * 3 - 50;
+            CHECK(tree.erase({key}, id));
+            oracle.erase(int_entry{key, id.pid, id.sid});
+        }
+        verify_against_oracle(tree, oracle);
+        tree.close();
+    }
+
+    // Reopen in completely fresh file_manager and buffer_pool_manager.
+    {
+        file_manager fm;
+        buffer_pool_manager bpm(fm, 4);
+        bplus_tree tree(fm, bpm, p, codec);
+        verify_against_oracle(tree, oracle);
+        tree.insert({999}, make_rid(5, 7));
+        oracle.emplace(999, 5, 7);
+        verify_against_oracle(tree, oracle);
+        tree.close();
+    }
+}
+
+void test_corruption_detection(temp_dir& tmp)
+{
+    const row_codec codec = int_codec();
+
+    // Case 1: Bad metadata entry_count detected by check_tree().
+    {
+        const fs::path p = tmp.path / "corrupt_count.idx";
+        {
+            file_manager fm;
+            buffer_pool_manager bpm(fm, 6);
+            bplus_tree::initialize(fm, bpm, p, codec, bplus_tree_options{4});
+            bplus_tree tree(fm, bpm, p, codec);
+            for(std::int32_t k = 1; k <= 12; ++k)
+                tree.insert({k}, make_rid(2, static_cast<slot_id>(k)));
+            tree.close();
+        }
+        {
+            file_manager fm;
+            buffer_pool_manager bpm(fm, 6);
+            const file_id fid = fm.open_file(p.string());
+            {
+                page_guard g = bpm.fetch_page(fid, index_meta_page, access_type::write);
+                write_u64(g.get()->data() + 40, 999);
+            }
+            bpm.close_file(fid);
+        }
+        {
+            file_manager fm;
+            buffer_pool_manager bpm(fm, 6);
+            bplus_tree tree(fm, bpm, p, codec);
+            expect_error(error_code::invalid_format, [&] { tree.check_tree(); });
+            tree.close();
+        }
+    }
+
+    // Case 2: Corrupt next leaf encountered mid-scan marks cursor failed & releases lock.
+    {
+        const fs::path p = tmp.path / "corrupt_leaf.idx";
+        page_id second_leaf = invalid_page_id;
+        {
+            file_manager fm;
+            buffer_pool_manager bpm(fm, 6);
+            bplus_tree::initialize(fm, bpm, p, codec, bplus_tree_options{4});
+            bplus_tree tree(fm, bpm, p, codec);
+            for(std::int32_t k = 1; k <= 10; ++k)
+                tree.insert({k}, make_rid(2, static_cast<slot_id>(k)));
+            tree.close();
+        }
+        {
+            file_manager fm;
+            buffer_pool_manager bpm(fm, 6);
+            const file_id fid = fm.open_file(p.string());
+            page_id first_leaf = invalid_page_id;
+            {
+                page_guard mg = bpm.fetch_page(fid, index_meta_page, access_type::read);
+                first_leaf = read_u64(mg.view()->data() + 24);
+            }
+            {
+                page_guard fg = bpm.fetch_page(fid, first_leaf, access_type::read);
+                second_leaf = read_u64(fg.view()->data() + 32);
+            }
+            CHECK(second_leaf != invalid_page_id);
+            // Corrupt trailing reserved zero byte in second_leaf.
+            {
+                page_guard sg = bpm.fetch_page(fid, second_leaf, access_type::write);
+                (*sg.get())[page_size - 1] = std::byte{0xFF};
+            }
+            bpm.close_file(fid);
+        }
+        {
+            file_manager fm;
+            buffer_pool_manager bpm(fm, 6);
+            bplus_tree tree(fm, bpm, p, codec);
+            index_cursor cur = tree.scan();
+            CHECK(cur.active());
+            bool saw_corrupt = false;
+            try
+            {
+                while(cur.next().has_value())
+                {
+                }
+            }
+            catch(const db_error& error)
+            {
+                CHECK(error.code() == error_code::invalid_format);
+                saw_corrupt = true;
+            }
+            CHECK(saw_corrupt);
+            CHECK(!cur.active());
+            // Subsequent next() on a failed cursor must keep throwing, never return nullopt.
+            expect_error(error_code::invalid_argument, [&] { (void)cur.next(); });
+            // Cursor registration was released on failure, so close() succeeds cleanly.
+            tree.close();
+        }
+    }
+
+    // Case 3: Bad magic on page 1 fails constructor and releases file handle.
+    {
+        const fs::path p = tmp.path / "corrupt_magic.idx";
+        {
+            file_manager fm;
+            buffer_pool_manager bpm(fm, 4);
+            bplus_tree::initialize(fm, bpm, p, codec, bplus_tree_options{4});
+            const file_id fid = fm.open_file(p.string());
+            {
+                page_guard g = bpm.fetch_page(fid, index_meta_page, access_type::write);
+                write_u32(g.get()->data(), 0xDEADBEEF);
+            }
+            bpm.close_file(fid);
+        }
+        {
+            file_manager fm;
+            buffer_pool_manager bpm(fm, 4);
+            expect_error(error_code::invalid_format, [&] {
+                bplus_tree bad(fm, bpm, p, codec);
+            });
+            // File handle must have been closed on constructor failure, so fm can remove it.
+            fm.remove_file(p.string());
+        }
+    }
+}
+
 } // namespace
 
 int main()
@@ -374,6 +701,10 @@ int main()
     test_validation_and_cursor_locking(tmp);
     test_small_capacity_oracle(tmp, 4);
     test_small_capacity_oracle(tmp, 5);
+    test_int_extremes_and_ranges(tmp);
+    test_composite_and_float_keys(tmp);
+    test_reopen_persistence(tmp);
+    test_corruption_detection(tmp);
 
     if(failures != 0)
     {
