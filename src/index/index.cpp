@@ -1380,6 +1380,176 @@ std::uint64_t bplus_tree::entry_count() const
         absent keys or empty scan results.
 */
 
+page_id bplus_tree::find_leaf(const index_meta& meta, const index_key& key, rid id) const
+{
+    const page_id num_pages = fm_.get_file(*fid_).get_num_pages();
+    const std::size_t max_steps = static_cast<std::size_t>(num_pages - first_index_node_page);
+
+    page_id curr_pid = meta.root;
+    page_id expected_parent = invalid_page_id;
+    for(std::size_t step = 0; step < max_steps; ++step)
+    {
+        Inode node = read_node(curr_pid);
+        require(!node.is_free(),
+                error_code::invalid_format,
+                "tree descent reached free page");
+        require(node.parent == expected_parent,
+                error_code::invalid_format,
+                "parent pointer mismatch during tree descent");
+        if(node.is_leaf())
+            return curr_pid;
+
+        require(!node.entries.empty(),
+                error_code::invalid_format,
+                "internal node has zero entries");
+        std::size_t r = node.lower_bound(key, id);
+        if(r == node.entries.size())
+            r = node.entries.size() - 1;
+        expected_parent = curr_pid;
+        curr_pid = node.entries[r].child;
+    }
+
+    throw db_error(error_code::invalid_format, "cycle detected during B+ tree descent");
+}
+
+bool bplus_tree::contains(const index_key& key) const
+{
+    require_ready(false);
+    validate_full_key(key, codec_);
+
+    index_range range;
+    range.equality_prefix = key;
+    index_cursor cursor = scan(std::move(range));
+    return cursor.next().has_value();
+}
+
+bool bplus_tree::contains(const index_key& key, rid id) const
+{
+    require_ready(false);
+    validate_full_key(key, codec_);
+    valid_rid(id);
+
+    const index_meta meta = read_meta();
+    const page_id leaf_pid = find_leaf(meta, key, id);
+    const Inode leaf = read_node(leaf_pid);
+    const std::size_t r = leaf.lower_bound(key, id);
+    return r < leaf.entries.size() &&
+           compare_physical_key(leaf.entries[r].key, leaf.entries[r].id, key, id) == 0;
+}
+
+std::vector<rid> bplus_tree::find(const index_key& key) const
+{
+    require_ready(false);
+    validate_full_key(key, codec_);
+
+    index_range range;
+    range.equality_prefix = key;
+    index_cursor cursor = scan(std::move(range));
+    std::vector<rid> result;
+    while(std::optional<index_item> item = cursor.next())
+        result.push_back(item->id);
+    return result;
+}
+
+index_cursor bplus_tree::scan(index_range range) const
+{
+    require_ready(false);
+    if(!validate_range(range, codec_))
+        return index_cursor(*this, std::move(range), invalid_page_id, invalid_page_id, {}, 0, true);
+
+    const index_meta meta = read_meta();
+    if(meta.entry_count == 0)
+        return index_cursor(*this, std::move(range), invalid_page_id, invalid_page_id, {}, 0, true);
+
+    const page_id num_pages = fm_.get_file(*fid_).get_num_pages();
+    const std::size_t max_steps = static_cast<std::size_t>(num_pages - first_index_node_page);
+
+    page_id curr_pid = invalid_page_id;
+    Inode leaf;
+    if(range.equality_prefix.empty() && !range.lower)
+    {
+        curr_pid = meta.first_leaf;
+        leaf = read_node(curr_pid);
+        require(leaf.is_leaf() && leaf.previous == invalid_page_id,
+                error_code::invalid_format,
+                "invalid first_leaf during index scan");
+    }
+    else
+    {
+        page_id pid = meta.root;
+        page_id expected_parent = invalid_page_id;
+        bool reached_leaf = false;
+        for(std::size_t step = 0; step < max_steps; ++step)
+        {
+            Inode node = read_node(pid);
+            require(!node.is_free(),
+                    error_code::invalid_format,
+                    "range scan reached free page");
+            require(node.parent == expected_parent,
+                    error_code::invalid_format,
+                    "parent pointer mismatch during range scan");
+            if(node.is_leaf())
+            {
+                curr_pid = pid;
+                leaf = std::move(node);
+                reached_leaf = true;
+                break;
+            }
+
+            require(!node.entries.empty(),
+                    error_code::invalid_format,
+                    "internal node has zero entries during range scan");
+            // Find the first child whose maximum key satisfies the lower edge.
+            std::size_t lo = 0;
+            std::size_t hi = node.entries.size();
+            while(lo < hi)
+            {
+                const std::size_t mid = lo + (hi - lo) / 2;
+                if(!satisfies_lower(node.entries[mid].key, range))
+                    lo = mid + 1;
+                else
+                    hi = mid;
+            }
+            if(lo == node.entries.size())
+            {
+                // Even the largest key in the entire tree is below the lower bound.
+                return index_cursor(*this, std::move(range), invalid_page_id, invalid_page_id, {}, 0, true);
+            }
+            expected_parent = pid;
+            pid = node.entries[lo].child;
+        }
+        require(reached_leaf,
+                error_code::invalid_format,
+                "cycle detected during range scan descent");
+    }
+
+    // Buffer the first leaf containing matching entries, advancing if needed.
+    std::vector<index_item> items;
+    bool hit_upper = false;
+    std::size_t leaf_hops = 1;
+    while(true)
+    {
+        collect_matching_leaf_items(leaf, range, items, hit_upper);
+        if(!items.empty())
+        {
+            const page_id next_pid = hit_upper ? invalid_page_id : leaf.next;
+            return index_cursor(*this, std::move(range), curr_pid, next_pid, std::move(items), 0, false);
+        }
+        if(hit_upper || leaf.next == invalid_page_id)
+            return index_cursor(*this, std::move(range), invalid_page_id, invalid_page_id, {}, 0, true);
+
+        require(leaf_hops < max_steps,
+                error_code::invalid_format,
+                "leaf chain cycle detected during initial range scan");
+        const page_id prev_pid = curr_pid;
+        curr_pid = leaf.next;
+        leaf = read_node(curr_pid);
+        require(leaf.is_leaf() && leaf.previous == prev_pid,
+                error_code::invalid_format,
+                "broken leaf chain during range scan");
+        ++leaf_hops;
+    }
+}
 
 
 /*
@@ -1448,6 +1618,183 @@ std::uint64_t bplus_tree::entry_count() const
         Any failure after physical writes begin marks state_ = failed and propagates.
 */
 
+void bplus_tree::refresh_max_key(page_id child_pid, const Inode_entry& new_max)
+{
+    const page_id num_pages = fm_.get_file(*fid_).get_num_pages();
+    const std::size_t max_steps = static_cast<std::size_t>(num_pages - first_index_node_page);
+
+    page_id curr_pid = child_pid;
+    Inode_entry propagated = new_max;
+    Inode curr = read_node(curr_pid);
+    page_id parent_pid = curr.parent;
+
+    for(std::size_t step = 0; parent_pid != invalid_page_id; ++step)
+    {
+        require(step < max_steps,
+                error_code::invalid_format,
+                "parent cycle detected while refreshing max key");
+        Inode parent = read_node(parent_pid);
+        require(parent.is_internal(),
+                error_code::invalid_format,
+                "child parent pointer targets non-internal node");
+        const std::size_t r = parent.find_child(curr_pid);
+        require(r < parent.entries.size(),
+                error_code::invalid_format,
+                "child page missing from parent entries");
+
+        parent.entries[r].key = propagated.key;
+        parent.entries[r].id = propagated.id;
+        parent.entries[r].child = curr_pid;
+        write_node(parent_pid, parent);
+
+        if(r + 1 < parent.entries.size())
+            return;
+
+        curr_pid = parent_pid;
+        propagated = parent.entries.back();
+        parent_pid = parent.parent;
+    }
+}
+
+void bplus_tree::solve_overflow(index_meta& meta, page_id pid, Inode overflowed)
+{
+    while(true)
+    {
+        const std::size_t split = overflowed.entries.size() / 2;
+        const page_id right_pid = allocate_node_page(meta);
+
+        Inode right;
+        right.kind = overflowed.kind;
+        right.parent = overflowed.parent;
+        right.previous = invalid_page_id;
+        right.next = invalid_page_id;
+        right.entries.reserve(overflowed.entries.size() - split);
+        for(std::size_t i = split; i < overflowed.entries.size(); ++i)
+            right.entries.push_back(std::move(overflowed.entries[i]));
+        overflowed.entries.resize(split);
+
+        if(overflowed.is_leaf())
+        {
+            const page_id old_next = overflowed.next;
+            right.previous = pid;
+            right.next = old_next;
+            overflowed.next = right_pid;
+            if(old_next != invalid_page_id)
+            {
+                Inode next_leaf = read_node(old_next);
+                require(next_leaf.is_leaf() && next_leaf.previous == pid,
+                        error_code::invalid_format,
+                        "broken leaf previous link during split");
+                next_leaf.previous = right_pid;
+                write_node(old_next, next_leaf);
+            }
+        }
+        else
+        {
+            adopt_children(right_pid, right.entries);
+        }
+
+        Inode_entry left_max = overflowed.entries.back();
+        left_max.child = pid;
+        Inode_entry right_max = right.entries.back();
+        right_max.child = right_pid;
+
+        if(overflowed.parent == invalid_page_id)
+        {
+            const page_id new_root_pid = allocate_node_page(meta);
+            overflowed.parent = new_root_pid;
+            right.parent = new_root_pid;
+            write_node(pid, overflowed);
+            write_node(right_pid, right);
+
+            Inode new_root;
+            new_root.kind = Inode_type::internal;
+            new_root.parent = invalid_page_id;
+            new_root.entries.reserve(2);
+            new_root.entries.push_back(std::move(left_max));
+            new_root.entries.push_back(std::move(right_max));
+            write_node(new_root_pid, new_root);
+
+            meta.root = new_root_pid;
+            return;
+        }
+
+        const page_id parent_pid = overflowed.parent;
+        write_node(pid, overflowed);
+        write_node(right_pid, right);
+
+        Inode parent = read_node(parent_pid);
+        require(parent.is_internal(),
+                error_code::invalid_format,
+                "parent of split node is not internal");
+        const std::size_t r = parent.find_child(pid);
+        require(r < parent.entries.size(),
+                error_code::invalid_format,
+                "split node missing from parent entries");
+
+        parent.entries[r] = std::move(left_max);
+        parent.entries.insert(parent.entries.begin() + static_cast<std::ptrdiff_t>(r + 1),
+                              std::move(right_max));
+
+        if(parent.entries.size() <= node_capacity_)
+        {
+            write_node(parent_pid, parent);
+            if(r + 2 == parent.entries.size() && parent.parent != invalid_page_id)
+                refresh_max_key(parent_pid, parent.entries.back());
+            return;
+        }
+
+        pid = parent_pid;
+        overflowed = std::move(parent);
+    }
+}
+
+void bplus_tree::insert(const index_key& key, rid id)
+{
+    require_ready(true);
+    validate_full_key(key, codec_);
+    valid_rid(id);
+
+    index_meta meta = read_meta();
+    const page_id leaf_pid = find_leaf(meta, key, id);
+    Inode leaf = read_node(leaf_pid);
+    const std::size_t r = leaf.lower_bound(key, id);
+    if(r < leaf.entries.size() &&
+       compare_physical_key(leaf.entries[r].key, leaf.entries[r].id, key, id) == 0)
+    {
+        throw db_error(error_code::internal_error, "duplicate physical index entry");
+    }
+
+    Inode_entry inserted;
+    inserted.key = key;
+    inserted.id = id;
+    inserted.child = invalid_page_id;
+    leaf.entries.reserve(leaf.entries.size() + 1);
+    leaf.entries.insert(leaf.entries.begin() + static_cast<std::ptrdiff_t>(r),
+                        std::move(inserted));
+
+    try
+    {
+        if(leaf.entries.size() <= node_capacity_)
+        {
+            write_node(leaf_pid, leaf);
+            if(r + 1 == leaf.entries.size() && leaf.parent != invalid_page_id)
+                refresh_max_key(leaf_pid, leaf.entries.back());
+        }
+        else
+        {
+            solve_overflow(meta, leaf_pid, std::move(leaf));
+        }
+
+        ++meta.entry_count;
+        write_meta(meta);
+    }
+    catch(...)
+    {
+        state_ = tree_state::failed;
+        throw;
+    }
+}
 
 
 /*
