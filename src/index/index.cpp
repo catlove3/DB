@@ -4,8 +4,10 @@
 #include <db/storage/file_manager.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <string>
+#include <utility>
 
 namespace
 {
@@ -484,6 +486,129 @@ namespace
         return node;
     }
 
+    void validate_value_for_column(const value& v, const column_spec& col, bool check_max_length)
+    {
+        valid_value(v);
+        const bool type_ok =
+            (col.type == data_type::INT && std::holds_alternative<std::int32_t>(v)) ||
+            (col.type == data_type::FLOAT && std::holds_alternative<double>(v)) ||
+            (col.type == data_type::VARCHAR && std::holds_alternative<std::string>(v));
+        require(type_ok, error_code::type_mismatch, "index value type does not match column type");
+        if(check_max_length && col.type == data_type::VARCHAR)
+        {
+            require(std::get<std::string>(v).size() <= col.max_length,
+                    error_code::value_out_of_range,
+                    "index string value exceeds column maximum length");
+        }
+    }
+
+    void validate_full_key(const index_key& key, const row_codec& codec)
+    {
+        const std::vector<column_spec>& cols = codec.columns();
+        require(key.size() == cols.size(),
+                error_code::invalid_argument,
+                "index key column count does not match codec");
+        for(std::size_t i = 0; i < cols.size(); ++i)
+            validate_value_for_column(key[i], cols[i], true);
+        // Verify full codec compatibility before touching pages.
+        (void)codec.encode(key);
+    }
+
+    // Validate index_range against codec columns. Return false if the range is
+    // logically contradictory (valid empty range), true if it may match entries.
+    bool validate_range(const index_range& range, const row_codec& codec)
+    {
+        const std::vector<column_spec>& cols = codec.columns();
+        require(range.equality_prefix.size() <= cols.size(),
+                error_code::invalid_argument,
+                "index range prefix exceeds key column count");
+        for(std::size_t i = 0; i < range.equality_prefix.size(); ++i)
+            validate_value_for_column(range.equality_prefix[i], cols[i], false);
+
+        if(range.lower || range.upper)
+        {
+            require(range.equality_prefix.size() < cols.size(),
+                    error_code::invalid_argument,
+                    "index range bound has no remaining key column");
+            const column_spec& bound_col = cols[range.equality_prefix.size()];
+            if(range.lower)
+                validate_value_for_column(range.lower->key, bound_col, false);
+            if(range.upper)
+                validate_value_for_column(range.upper->key, bound_col, false);
+            if(range.lower && range.upper)
+            {
+                const int cmp = compare_index_value(range.lower->key, range.upper->key);
+                if(cmp > 0 || (cmp == 0 && !(range.lower->inclusive && range.upper->inclusive)))
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    // Monotonic predicate: true once entry_key reaches or passes the range's lower edge.
+    bool satisfies_lower(const index_key& entry_key, const index_range& range)
+    {
+        const std::size_t prefix_len = range.equality_prefix.size();
+        for(std::size_t i = 0; i < prefix_len; ++i)
+        {
+            const int cmp = compare_index_value(entry_key[i], range.equality_prefix[i]);
+            if(cmp < 0)
+                return false;
+            if(cmp > 0)
+                return true;
+        }
+        if(!range.lower)
+            return true;
+        const int cmp = compare_index_value(entry_key[prefix_len], range.lower->key);
+        if(cmp < 0)
+            return false;
+        if(cmp > 0)
+            return true;
+        return range.lower->inclusive;
+    }
+
+    // Monotonic predicate: true while entry_key stays at or before the range's upper edge.
+    bool satisfies_upper(const index_key& entry_key, const index_range& range)
+    {
+        const std::size_t prefix_len = range.equality_prefix.size();
+        for(std::size_t i = 0; i < prefix_len; ++i)
+        {
+            const int cmp = compare_index_value(entry_key[i], range.equality_prefix[i]);
+            if(cmp < 0)
+                return true;
+            if(cmp > 0)
+                return false;
+        }
+        if(!range.upper)
+            return true;
+        const int cmp = compare_index_value(entry_key[prefix_len], range.upper->key);
+        if(cmp < 0)
+            return true;
+        if(cmp > 0)
+            return false;
+        return range.upper->inclusive;
+    }
+
+    // Populate buffered matching items from one leaf node. Sets hit_upper=true if
+    // any entry exceeded the range's upper bound (so subsequent leaves can be skipped).
+    void collect_matching_leaf_items(const Inode& leaf, const index_range& range,
+                                     std::vector<index_item>& out, bool& hit_upper)
+    {
+        out.clear();
+        hit_upper = false;
+        for(const Inode_entry& entry : leaf.entries)
+        {
+            if(!satisfies_lower(entry.key, range))
+                continue;
+            if(!satisfies_upper(entry.key, range))
+            {
+                hit_upper = true;
+                break;
+            }
+            out.push_back(index_item{entry.key, entry.id});
+        }
+    }
+
 }
 
 
@@ -678,6 +803,159 @@ namespace db
         invalid_argument / internal_error (never silent nullopt).
 */
 
+index_cursor::index_cursor(const bplus_tree& tree, index_range range,
+                           page_id current_leaf, page_id next_leaf,
+                           std::vector<index_item> leaf_items, std::size_t leaf_index,
+                           bool exhausted) noexcept
+    : tree_(&tree),
+      range_(std::move(range)),
+      current_leaf_(current_leaf),
+      next_leaf_(next_leaf),
+      leaf_items_(std::move(leaf_items)),
+      leaf_index_(leaf_index),
+      visited_leaves_(exhausted ? 0 : 1),
+      state_(exhausted ? cursor_state::exhausted : cursor_state::active)
+{
+    if(state_ == cursor_state::active)
+        tree_->register_cursor();
+}
+
+void index_cursor::release_registration() noexcept
+{
+    if(tree_ != nullptr && state_ == cursor_state::active)
+        tree_->unregister_cursor();
+}
+
+index_cursor::~index_cursor() noexcept
+{
+    close();
+}
+
+index_cursor::index_cursor(index_cursor&& other) noexcept
+    : tree_(other.tree_),
+      range_(std::move(other.range_)),
+      current_leaf_(other.current_leaf_),
+      next_leaf_(other.next_leaf_),
+      leaf_items_(std::move(other.leaf_items_)),
+      leaf_index_(other.leaf_index_),
+      visited_leaves_(other.visited_leaves_),
+      state_(other.state_)
+{
+    other.tree_ = nullptr;
+    other.current_leaf_ = invalid_page_id;
+    other.next_leaf_ = invalid_page_id;
+    other.leaf_items_.clear();
+    other.leaf_index_ = 0;
+    other.visited_leaves_ = 0;
+    other.state_ = cursor_state::moved;
+}
+
+index_cursor& index_cursor::operator=(index_cursor&& other) noexcept
+{
+    if(this == &other)
+        return *this;
+    close();
+    tree_ = other.tree_;
+    range_ = std::move(other.range_);
+    current_leaf_ = other.current_leaf_;
+    next_leaf_ = other.next_leaf_;
+    leaf_items_ = std::move(other.leaf_items_);
+    leaf_index_ = other.leaf_index_;
+    visited_leaves_ = other.visited_leaves_;
+    state_ = other.state_;
+
+    other.tree_ = nullptr;
+    other.current_leaf_ = invalid_page_id;
+    other.next_leaf_ = invalid_page_id;
+    other.leaf_items_.clear();
+    other.leaf_index_ = 0;
+    other.visited_leaves_ = 0;
+    other.state_ = cursor_state::moved;
+    return *this;
+}
+
+void index_cursor::close() noexcept
+{
+    if(state_ == cursor_state::active)
+        release_registration();
+    leaf_items_.clear();
+    leaf_index_ = 0;
+    current_leaf_ = invalid_page_id;
+    next_leaf_ = invalid_page_id;
+    if(state_ != cursor_state::moved)
+        state_ = cursor_state::closed;
+}
+
+bool index_cursor::active() const noexcept
+{
+    return state_ == cursor_state::active;
+}
+
+std::optional<index_item> index_cursor::next()
+{
+    if(state_ == cursor_state::exhausted)
+        return std::nullopt;
+    if(state_ == cursor_state::failed)
+        throw db_error(error_code::invalid_argument, "cannot advance failed index cursor");
+    if(state_ != cursor_state::active || tree_ == nullptr)
+        throw db_error(error_code::invalid_argument, "cannot advance closed index cursor");
+
+    while(true)
+    {
+        if(leaf_index_ < leaf_items_.size())
+            return leaf_items_[leaf_index_++];
+
+        if(next_leaf_ == invalid_page_id)
+        {
+            release_registration();
+            leaf_items_.clear();
+            leaf_index_ = 0;
+            current_leaf_ = invalid_page_id;
+            state_ = cursor_state::exhausted;
+            return std::nullopt;
+        }
+
+        try
+        {
+            tree_->require_ready(false);
+            const page_id num_pages = tree_->fm_.get_file(*tree_->fid_).get_num_pages();
+            require(num_pages >= first_index_node_page + 1,
+                    error_code::invalid_format,
+                    "index file truncated during scan");
+            const std::size_t max_leaves = static_cast<std::size_t>(num_pages - first_index_node_page);
+            require(visited_leaves_ < max_leaves,
+                    error_code::invalid_format,
+                    "leaf chain cycle detected during index scan");
+
+            const page_id expected_prev = current_leaf_;
+            const page_id target_pid = next_leaf_;
+            Inode leaf = tree_->read_node(target_pid);
+            require(leaf.is_leaf(),
+                    error_code::invalid_format,
+                    "leaf chain points to non-leaf page");
+            require(leaf.previous == expected_prev,
+                    error_code::invalid_format,
+                    "leaf chain previous pointer mismatch");
+
+            bool hit_upper = false;
+            collect_matching_leaf_items(leaf, range_, leaf_items_, hit_upper);
+            leaf_index_ = 0;
+            current_leaf_ = target_pid;
+            next_leaf_ = hit_upper ? invalid_page_id : leaf.next;
+            ++visited_leaves_;
+        }
+        catch(...)
+        {
+            release_registration();
+            leaf_items_.clear();
+            leaf_index_ = 0;
+            current_leaf_ = invalid_page_id;
+            next_leaf_ = invalid_page_id;
+            state_ = cursor_state::failed;
+            throw;
+        }
+    }
+}
 
 
 /*
@@ -759,6 +1037,310 @@ uint32_t bplus_tree::min_entries() const noexcept
 	return (node_capacity_ + 1u)/2u;
 }
 
+void bplus_tree::register_cursor() const noexcept
+{
+    ++active_cursors_;
+}
+
+void bplus_tree::unregister_cursor() const noexcept
+{
+    if(active_cursors_ > 0)
+        --active_cursors_;
+}
+
+void bplus_tree::require_ready(bool for_mutation) const
+{
+    require(state_ == tree_state::ready && fid_.has_value(),
+            state_ == tree_state::failed ? error_code::invalid_format : error_code::invalid_argument,
+            state_ == tree_state::failed ? "bplus_tree is in failed state" : "bplus_tree is closed");
+    if(for_mutation)
+    {
+        require(active_cursors_ == 0,
+                error_code::resource_busy,
+                "cannot mutate bplus_tree while index cursors are active");
+    }
+}
+
+index_meta bplus_tree::read_meta() const
+{
+    const page_id num_pages = fm_.get_file(*fid_).get_num_pages();
+    require(num_pages >= first_index_node_page + 1,
+            error_code::invalid_format,
+            "index file has fewer than 3 pages");
+    const page_guard guard = bpm_.fetch_page(*fid_, index_meta_page, access_type::read);
+    return decode_meta_page(*guard.view(), key_size_, num_pages);
+}
+
+void bplus_tree::write_meta(const index_meta& meta)
+{
+    page_guard guard = bpm_.fetch_page(*fid_, index_meta_page, access_type::write);
+    encode_meta_page(*guard.get(), meta);
+}
+
+Inode bplus_tree::read_node(page_id pid) const
+{
+    const page_id num_pages = fm_.get_file(*fid_).get_num_pages();
+    require(is_valid_node_page(pid, num_pages),
+            error_code::invalid_format,
+            "index node page_id out of range");
+    const page_guard guard = bpm_.fetch_page(*fid_, pid, access_type::read);
+    return decode_node_page(*guard.view(), codec_, node_capacity_, num_pages);
+}
+
+void bplus_tree::write_node(page_id pid, const Inode& node)
+{
+    const page_id num_pages = fm_.get_file(*fid_).get_num_pages();
+    require(is_valid_node_page(pid, num_pages),
+            error_code::internal_error,
+            "write_node target page_id out of range");
+    page_guard guard = bpm_.fetch_page(*fid_, pid, access_type::write);
+    encode_node_page(*guard.get(), node, codec_, node_capacity_);
+}
+
+void bplus_tree::adopt_children(page_id parent_pid, const std::vector<Inode_entry>& entries)
+{
+    for(const Inode_entry& entry : entries)
+    {
+        Inode child = read_node(entry.child);
+        require(!child.is_free(),
+                error_code::invalid_format,
+                "internal entry points to free page during re-parenting");
+        child.parent = parent_pid;
+        write_node(entry.child, child);
+    }
+}
+
+page_id bplus_tree::allocate_node_page(index_meta& meta)
+{
+    if(meta.free_head != invalid_page_id)
+    {
+        const page_id reused = meta.free_head;
+        Inode free_node = read_node(reused);
+        require(free_node.is_free(),
+                error_code::invalid_format,
+                "free_head points to non-free index page");
+        meta.free_head = free_node.next;
+        return reused;
+    }
+
+    page_guard guard = bpm_.new_page(*fid_);
+    const page_id pid = guard.page_no();
+    require(pid >= first_index_node_page,
+            error_code::internal_error,
+            "allocated index page has reserved page_id");
+    return pid;
+}
+
+void bplus_tree::recycle_node_page(index_meta& meta, page_id pid)
+{
+    Inode free_node;
+    free_node.kind = Inode_type::free;
+    free_node.parent = invalid_page_id;
+    free_node.previous = invalid_page_id;
+    free_node.next = meta.free_head;
+    write_node(pid, free_node);
+    meta.free_head = pid;
+}
+
+void bplus_tree::initialize(file_manager& fm, buffer_pool_manager& bpm,
+                            const std::filesystem::path& path,
+                            const row_codec& codec,
+                            bplus_tree_options options)
+{
+    require(!path.empty() && path.native().find('\0') == std::string::npos,
+            error_code::invalid_argument,
+            "index file path must not be empty");
+    const std::uint32_t key_size = codec.record_size();
+    const std::uint32_t max_cap = natural_capacity(key_size);
+    std::uint32_t capacity = max_cap;
+    if(options.node_capacity.has_value())
+    {
+        require(*options.node_capacity >= Inode_min_capacity && *options.node_capacity <= max_cap,
+                error_code::invalid_argument,
+                "configured index node_capacity is out of range");
+        capacity = *options.node_capacity;
+    }
+
+    const std::string path_str = path.string();
+    fm.create_file(path_str);
+    std::optional<file_id> fid;
+    try
+    {
+        fid = fm.open_file(path_str);
+        require(fm.get_file(*fid).get_num_pages() == 1,
+                error_code::invalid_argument,
+                "cannot initialize non-empty index file");
+
+        {
+            page_guard meta_guard = bpm.new_page(*fid);
+            require(meta_guard.page_no() == index_meta_page,
+                    error_code::internal_error,
+                    "unexpected index metadata page number");
+            index_meta meta;
+            meta.key_size = key_size;
+            meta.node_capacity = capacity;
+            meta.root = first_index_node_page;
+            meta.first_leaf = first_index_node_page;
+            meta.free_head = invalid_page_id;
+            meta.entry_count = 0;
+            encode_meta_page(*meta_guard.get(), meta);
+        }
+
+        {
+            page_guard root_guard = bpm.new_page(*fid);
+            require(root_guard.page_no() == first_index_node_page,
+                    error_code::internal_error,
+                    "unexpected index root leaf page number");
+            Inode empty_root;
+            empty_root.kind = Inode_type::leaf;
+            empty_root.parent = invalid_page_id;
+            empty_root.previous = invalid_page_id;
+            empty_root.next = invalid_page_id;
+            encode_node_page(*root_guard.get(), empty_root, codec, capacity);
+        }
+
+        bpm.close_file(*fid);
+        fid.reset();
+    }
+    catch(...)
+    {
+        if(fid)
+        {
+            try
+            {
+                bpm.close_file(*fid);
+            }
+            catch(...)
+            {
+            }
+        }
+        try
+        {
+            fm.remove_file(path_str);
+        }
+        catch(...)
+        {
+        }
+        throw;
+    }
+}
+
+bplus_tree::bplus_tree(file_manager& fm, buffer_pool_manager& bpm,
+                       std::filesystem::path path, row_codec codec)
+    : fm_(fm),
+      bpm_(bpm),
+      path_(std::move(path)),
+      codec_(std::move(codec))
+{
+    require(!path_.empty() && path_.native().find('\0') == std::string::npos,
+            error_code::invalid_argument,
+            "index file path must not be empty");
+    key_size_ = codec_.record_size();
+    (void)natural_capacity(key_size_);
+
+    fid_ = fm_.open_file(path_.string());
+    try
+    {
+        const index_meta meta = read_meta();
+        node_capacity_ = meta.node_capacity;
+
+        const Inode root_node = read_node(meta.root);
+        require(!root_node.is_free(),
+                error_code::invalid_format,
+                "index root page is marked free");
+        require(root_node.parent == invalid_page_id,
+                error_code::invalid_format,
+                "index root page has non-invalid parent");
+        if(root_node.is_internal())
+        {
+            require(root_node.entries.size() >= 2,
+                    error_code::invalid_format,
+                    "internal index root must have at least two children");
+        }
+        else
+        {
+            require(meta.first_leaf == meta.root &&
+                    root_node.previous == invalid_page_id &&
+                    root_node.next == invalid_page_id,
+                    error_code::invalid_format,
+                    "single-leaf root metadata mismatch");
+        }
+
+        if(meta.first_leaf != meta.root)
+        {
+            const Inode first = read_node(meta.first_leaf);
+            require(first.is_leaf() && first.previous == invalid_page_id,
+                    error_code::invalid_format,
+                    "invalid index first_leaf page");
+        }
+
+        state_ = tree_state::ready;
+    }
+    catch(...)
+    {
+        if(fid_)
+        {
+            try
+            {
+                bpm_.close_file(*fid_);
+            }
+            catch(...)
+            {
+            }
+            fid_.reset();
+        }
+        state_ = tree_state::closed;
+        throw;
+    }
+}
+
+bplus_tree::~bplus_tree() noexcept
+{
+    try
+    {
+        close();
+    }
+    catch(...)
+    {
+        std::fprintf(stderr, "[WARN] Failed to close bplus_tree '%s'.\n",
+                     path_.string().c_str());
+    }
+}
+
+void bplus_tree::close()
+{
+    if(state_ == tree_state::closed && !fid_)
+        return;
+    require(active_cursors_ == 0,
+            error_code::resource_busy,
+            "cannot close bplus_tree while index cursors are active");
+    const std::optional<file_id> target = fid_;
+    fid_.reset();
+    state_ = tree_state::closed;
+    if(target)
+        bpm_.close_file(*target);
+}
+
+bool bplus_tree::is_open() const noexcept
+{
+    return fid_.has_value() && state_ != tree_state::closed;
+}
+
+std::uint32_t bplus_tree::key_size() const noexcept
+{
+    return key_size_;
+}
+
+std::uint32_t bplus_tree::node_capacity() const noexcept
+{
+    return node_capacity_;
+}
+
+std::uint64_t bplus_tree::entry_count() const
+{
+    require_ready(false);
+    return read_meta().entry_count;
+}
 
 
 
