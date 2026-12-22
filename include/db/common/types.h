@@ -3,11 +3,13 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <optional>
-#include <vector>
 #include <string>
+#include <string_view>
 #include <variant>
+#include <vector>
 
 namespace db {
 	// Runtime file ID; 0 is valid and reopening can assign a different ID.
@@ -60,11 +62,91 @@ namespace db {
 		record_bytes bytes;
 	};
 
+	struct date_value
+	{
+		// Encoded as year * 10000 + month * 100 + day (0000-01-01 .. 9999-12-31).
+		// Lexicographical integer order matches chronological order.
+		std::int32_t encoded = 0;
+
+		bool operator==(const date_value& other) const noexcept { return encoded == other.encoded; }
+		bool operator!=(const date_value& other) const noexcept { return encoded != other.encoded; }
+		bool operator<(const date_value& other) const noexcept { return encoded < other.encoded; }
+		bool operator<=(const date_value& other) const noexcept { return encoded <= other.encoded; }
+		bool operator>(const date_value& other) const noexcept { return encoded > other.encoded; }
+		bool operator>=(const date_value& other) const noexcept { return encoded >= other.encoded; }
+	};
+
+	inline bool is_leap_year(int year) noexcept
+	{
+		return (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+	}
+
+	inline int days_in_month(int year, int month) noexcept
+	{
+		static constexpr int kDays[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+		if (month < 1 || month > 12)
+			return 0;
+		if (month == 2 && is_leap_year(year))
+			return 29;
+		return kDays[month - 1];
+	}
+
+	inline bool is_valid_date_parts(int year, int month, int day) noexcept
+	{
+		if (year < 0 || year > 9999 || month < 1 || month > 12)
+			return false;
+		return day >= 1 && day <= days_in_month(year, month);
+	}
+
+	inline bool is_valid_date(date_value d) noexcept
+	{
+		if (d.encoded < 101 || d.encoded > 99991231)
+			return false;
+		int year = d.encoded / 10000;
+		int month = (d.encoded / 100) % 100;
+		int day = d.encoded % 100;
+		return is_valid_date_parts(year, month, day);
+	}
+
+	inline std::optional<date_value> parse_date(std::string_view text) noexcept
+	{
+		if (text.size() != 10 || text[4] != '-' || text[7] != '-')
+			return std::nullopt;
+		auto parse_digits = [](std::string_view part) -> std::optional<int>
+		{
+			int result = 0;
+			for (char ch : part)
+			{
+				if (ch < '0' || ch > '9')
+					return std::nullopt;
+				result = result * 10 + (ch - '0');
+			}
+			return result;
+		};
+		auto year = parse_digits(text.substr(0, 4));
+		auto month = parse_digits(text.substr(5, 2));
+		auto day = parse_digits(text.substr(8, 2));
+		if (!year || !month || !day || !is_valid_date_parts(*year, *month, *day))
+			return std::nullopt;
+		return date_value{*year * 10000 + *month * 100 + *day};
+	}
+
+	inline std::string format_date(date_value d)
+	{
+		int year = d.encoded / 10000;
+		int month = (d.encoded / 100) % 100;
+		int day = d.encoded % 100;
+		char buf[16];
+		std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d", year, month, day);
+		return std::string(buf);
+	}
+
 	typedef std::variant<
     std::monostate,  // SQL NULL
     std::int32_t,   // INT
     double,         // FLOAT
-    std::string     // VARCHAR
+    std::string,    // VARCHAR
+    date_value      // DATE
 	> value;
 	typedef std::vector<value> row;
 
@@ -73,7 +155,8 @@ namespace db {
 	{
 		INT,
 		FLOAT,
-		VARCHAR
+		VARCHAR,
+		DATE
 	};
 
 	// SQL predicates keep UNKNOWN separate from false; WHERE retains only true_value.

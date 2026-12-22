@@ -81,6 +81,7 @@ type_
     : 'INT'
     | 'VARCHAR' '(' Integer ')'
     | 'FLOAT'
+    | 'DATE'
     ;
 
 order

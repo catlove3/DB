@@ -153,6 +153,7 @@ public:
 
     void visit(const integer_type& node) override;
     void visit(const floating_type& node) override;
+    void visit(const date_type& node) override;
     void visit(const varchar_type& node) override;
     void visit(const not_null_attribute& node) override;
     void visit(const default_attribute& node) override;
@@ -206,11 +207,11 @@ private:
 
     // ---------- Semantic validation ----------
 
-    void validate_value(const value& input, data_type expected_type,
+    void validate_value(value& input, data_type expected_type,
                         std::uint32_t max_length, bool nullable,
                         source_position position) const;
     void validate_comparison(const bound_column& left,
-                             const bound_operand& right,
+                             bound_operand& right,
                              source_position position) const;
     void validate_grouping(const bound_select& query,
                            source_position position) const;
@@ -363,7 +364,7 @@ std::vector<std::size_t> binding_visitor::resolve_key_columns(
     return columns;
 }
 
-void binding_visitor::validate_value(const value& input,data_type expected_type,
+void binding_visitor::validate_value(value& input,data_type expected_type,
     std::uint32_t max_length,bool nullable,source_position position) const
 {
     if(std::holds_alternative<std::monostate>(input))
@@ -371,6 +372,24 @@ void binding_visitor::validate_value(const value& input,data_type expected_type,
         if(!nullable)
             fail(error_code::not_null_violation,"NULL in a non-null column",position);
         return;
+    }
+    if(expected_type == data_type::DATE)
+    {
+        if(const std::string * text = std::get_if<std::string>(&input))
+        {
+            std::optional<date_value> parsed = parse_date(*text);
+            if(!parsed)
+                fail(error_code::value_out_of_range,"invalid date literal",position);
+            input = *parsed;
+            return;
+        }
+        if(const date_value * d = std::get_if<date_value>(&input))
+        {
+            if(!is_valid_date(*d))
+                fail(error_code::value_out_of_range,"invalid date value",position);
+            return;
+        }
+        fail(error_code::type_mismatch,"value type does not match DATE column",position);
     }
     bool matches = (expected_type == data_type::INT && std::holds_alternative<std::int32_t>(input)) ||
                    (expected_type == data_type::FLOAT && std::holds_alternative<double>(input)) ||
@@ -382,7 +401,7 @@ void binding_visitor::validate_value(const value& input,data_type expected_type,
             fail(error_code::value_out_of_range,"string exceeds column width",position);
 }
 
-void binding_visitor::validate_comparison(const bound_column& left,const bound_operand& right,
+void binding_visitor::validate_comparison(const bound_column& left,bound_operand& right,
     source_position position) const
 {
     if(const bound_column * column = std::get_if<bound_column>(&right))
@@ -390,7 +409,7 @@ void binding_visitor::validate_comparison(const bound_column& left,const bound_o
         if(left.type != column->type)
             fail(error_code::type_mismatch,"incompatible comparison columns",position);
     }
-    else if(const value * literal_value = std::get_if<value>(&right))
+    else if(value * literal_value = std::get_if<value>(&right))
         validate_value(*literal_value,left.type,std::numeric_limits<std::uint32_t>::max(),true,position);
     else
     {
@@ -452,7 +471,7 @@ bound_aggregate binding_visitor::bind_aggregate(const aggregate_expression& node
         // This aggregate belongs to the current query's input rows.
         result.argument = *column;
         if((function == aggregate_function::sum || function == aggregate_function::average) &&
-           column->type == data_type::VARCHAR)
+           column->type != data_type::INT && column->type != data_type::FLOAT)
             fail(error_code::type_mismatch,"SUM/AVG require a numeric column",node.position);
     }
     else if(function != aggregate_function::count || !std::holds_alternative<wildcard_result>(argument))
@@ -698,8 +717,12 @@ void binding_visitor::visit(const in_predicate& node)
     node_result right = dispatch(*node.right);
     if(std::vector<value> * values = std::get_if<std::vector<value>>(&right))
     {
-        for(const value& input : *values)
-            validate_comparison(result.column,bound_operand{input},node.position);
+        for(value& input : *values)
+        {
+            bound_operand operand{std::move(input)};
+            validate_comparison(result.column,operand,node.position);
+            input = std::move(std::get<value>(operand));
+        }
         result.right = std::move(*values);
     }
     else if(bound_subquery * query = std::get_if<bound_subquery>(&right))
@@ -828,6 +851,11 @@ void binding_visitor::visit(const integer_type&)
 void binding_visitor::visit(const floating_type&)
 {
     result_.emplace<bound_type>(bound_type{data_type::FLOAT,0});
+}
+
+void binding_visitor::visit(const date_type&)
+{
+    result_.emplace<bound_type>(bound_type{data_type::DATE,0});
 }
 
 void binding_visitor::visit(const not_null_attribute&)
@@ -1428,9 +1456,13 @@ void check_value_type(const value& input,data_type type)
         return;
     bool matches = (type == data_type::INT && std::holds_alternative<std::int32_t>(input)) ||
                    (type == data_type::FLOAT && std::holds_alternative<double>(input)) ||
-                   (type == data_type::VARCHAR && std::holds_alternative<std::string>(input));
+                   (type == data_type::VARCHAR && std::holds_alternative<std::string>(input)) ||
+                   (type == data_type::DATE && std::holds_alternative<date_value>(input));
     if(!matches)
         throw db_error(error_code::type_mismatch,"predicate value has the wrong type");
+    if(const date_value * d = std::get_if<date_value>(&input))
+        if(!is_valid_date(*d))
+            throw db_error(error_code::value_out_of_range,"invalid date predicate value");
     if(const double * number = std::get_if<double>(&input))
         if(!std::isfinite(*number))
             throw db_error(error_code::value_out_of_range,"non-finite predicate value");
@@ -1984,7 +2016,8 @@ result_spool::result_spool(result_schema columns, spool_options options)
     add_spool_bytes(used_bytes_,columns_.capacity(),sizeof(result_column),options_.memory_limit_bytes);
     for(const result_column& column : columns_)
     {
-        if(column.type != data_type::INT && column.type != data_type::FLOAT && column.type != data_type::VARCHAR)
+        if(column.type != data_type::INT && column.type != data_type::FLOAT &&
+           column.type != data_type::VARCHAR && column.type != data_type::DATE)
             throw db_error(error_code::invalid_argument,"invalid result spool column type");
         add_spool_bytes(used_bytes_,column.label.capacity(),1,options_.memory_limit_bytes);
         add_spool_bytes(used_bytes_,1,1,options_.memory_limit_bytes);
@@ -2031,7 +2064,8 @@ void result_spool::append(const row& values)
             }
             bool matches = (columns_[i].type == data_type::INT && std::holds_alternative<std::int32_t>(input)) ||
                            (columns_[i].type == data_type::FLOAT && std::holds_alternative<double>(input)) ||
-                           (columns_[i].type == data_type::VARCHAR && std::holds_alternative<std::string>(input));
+                           (columns_[i].type == data_type::VARCHAR && std::holds_alternative<std::string>(input)) ||
+                           (columns_[i].type == data_type::DATE && std::holds_alternative<date_value>(input));
             if(!matches)
                 throw db_error(error_code::internal_error,"result value does not match its column type");
             if(const double * number = std::get_if<double>(&input))
@@ -3096,6 +3130,13 @@ output_cell format_value(const value& input)
     if(const std::string * text = std::get_if<std::string>(&input))
         return {*text,true};
 
+    if(const date_value * d = std::get_if<date_value>(&input))
+    {
+        if(!is_valid_date(*d))
+            throw db_error(error_code::internal_error,"invalid date output value");
+        return {format_date(*d),false};
+    }
+
     throw db_error(error_code::internal_error,"invalid output value");
 }
 
@@ -3105,7 +3146,8 @@ void validate_output_value(const value& input,data_type type,bool nullable)
     bool matches = std::holds_alternative<std::monostate>(input) ? nullable :
         (type == data_type::INT && std::holds_alternative<std::int32_t>(input)) ||
         (type == data_type::FLOAT && std::holds_alternative<double>(input)) ||
-        (type == data_type::VARCHAR && std::holds_alternative<std::string>(input));
+        (type == data_type::VARCHAR && std::holds_alternative<std::string>(input)) ||
+        (type == data_type::DATE && std::holds_alternative<date_value>(input));
 
     if(!matches)
         throw db_error(error_code::internal_error,"output value does not match its schema");
@@ -3342,6 +3384,7 @@ std::string column_type_name(const column_schema& column)
         case data_type::INT: return "INT";
         case data_type::FLOAT: return "FLOAT";
         case data_type::VARCHAR: return "VARCHAR(" + std::to_string(column.max_length) + ")";
+        case data_type::DATE: return "DATE";
     }
 
     throw db_error(error_code::internal_error,"invalid described column type");

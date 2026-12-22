@@ -306,6 +306,7 @@ public:
 
 struct integer_type final : detail::ast_leaf<integer_type, type_specification> {};
 struct floating_type final : detail::ast_leaf<floating_type, type_specification> {};
+struct date_type final : detail::ast_leaf<date_type, type_specification> {};
 
 struct varchar_type final : detail::ast_leaf<varchar_type, type_specification>
 {
@@ -500,6 +501,7 @@ public:
     virtual void visit(const limit_clause& node) = 0;
     virtual void visit(const integer_type& node) = 0;
     virtual void visit(const floating_type& node) = 0;
+    virtual void visit(const date_type& node) = 0;
     virtual void visit(const varchar_type& node) = 0;
     virtual void visit(const not_null_attribute& node) = 0;
     virtual void visit(const default_attribute& node) = 0;

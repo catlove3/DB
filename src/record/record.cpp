@@ -997,15 +997,15 @@ row_codec::row_codec(std::vector<column_spec> columns):columns_(columns)
         data_type type = columns[i].type;
         uint32_t to_increase = 0;
 
-        if(type == data_type::INT || type == data_type::FLOAT)
+        if(type == data_type::INT || type == data_type::FLOAT || type == data_type::DATE)
         {
             if(columns[i].max_length != 0)
                 throw db_error(
                     error_code::invalid_argument,
-                    "numeric columns max_lengths must be zero"
+                    "fixed-width columns max_lengths must be zero"
                 );
 
-            to_increase = (type == data_type::INT)?4:8;
+            to_increase = (type == data_type::FLOAT)?8:4;
         }
         else if(type == data_type::VARCHAR)
         {
@@ -1071,11 +1071,17 @@ record_bytes row_codec::encode(const row& values) const
         }
         bool correct_type = (col.type == data_type::INT && std::holds_alternative<std::int32_t>(val))   ||
                             (col.type == data_type::FLOAT && std::holds_alternative<double>(val))       ||
-                            (col.type == data_type::VARCHAR && std::holds_alternative<std::string>(val));
+                            (col.type == data_type::VARCHAR && std::holds_alternative<std::string>(val)) ||
+                            (col.type == data_type::DATE && std::holds_alternative<date_value>(val));
         if(!correct_type)
             throw db_error(
                 error_code::type_mismatch,
                 "value type does not match column type"
+            );
+        if(col.type == data_type::DATE && !is_valid_date(std::get<date_value>(val)))
+            throw db_error(
+                error_code::value_out_of_range,
+                "date value is invalid"
             );
         if(col.type == data_type::FLOAT && !std::isfinite(std::get<double>(val)))
             throw db_error(
@@ -1113,6 +1119,11 @@ record_bytes row_codec::encode(const row& values) const
         {
             std::int32_t num = std::get<std::int32_t>(val);
             write_u32(dest,static_cast<std::uint32_t>(num));
+        };break;
+        case data_type::DATE:
+        {
+            date_value d = std::get<date_value>(val);
+            write_u32(dest,static_cast<std::uint32_t>(d.encoded));
         };break;
         case data_type::FLOAT:
         {
@@ -1201,6 +1212,22 @@ row row_codec::decode(const record_bytes& bytes) const
                 ? static_cast<std::int64_t>(bits)
                 : static_cast<std::int64_t>(bits) - (std::int64_t{1} << 32);
             ret[i] = static_cast<std::int32_t>(num);
+        };break;
+        case data_type::DATE:
+        {
+            uint32_t bits = read_u32(bytes.data() + offsets_[i]);
+            if(bits > 0x7fffffffu)
+                throw db_error(
+                    error_code::invalid_format,
+                    "invalid date value in stored record"
+                );
+            date_value d{static_cast<std::int32_t>(bits)};
+            if(!is_valid_date(d))
+                throw db_error(
+                    error_code::invalid_format,
+                    "invalid date value in stored record"
+                );
+            ret[i] = d;
         };break;
         case data_type::FLOAT:
         {

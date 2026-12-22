@@ -117,6 +117,10 @@ namespace
 			{
 				return compare_value<std::string>(left,right);
 			}
+			case 4:
+			{
+				return compare_value<date_value>(left,right);
+			}
 		}
 
 		throw db_error(
@@ -494,8 +498,15 @@ namespace
         const bool type_ok =
             (col.type == data_type::INT && std::holds_alternative<std::int32_t>(v)) ||
             (col.type == data_type::FLOAT && std::holds_alternative<double>(v)) ||
-            (col.type == data_type::VARCHAR && std::holds_alternative<std::string>(v));
+            (col.type == data_type::VARCHAR && std::holds_alternative<std::string>(v)) ||
+            (col.type == data_type::DATE && std::holds_alternative<date_value>(v));
         require(type_ok, error_code::type_mismatch, "index value type does not match column type");
+        if(col.type == data_type::DATE)
+        {
+            require(is_valid_date(std::get<date_value>(v)),
+                    error_code::value_out_of_range,
+                    "index date value is invalid");
+        }
         if(check_max_length && col.type == data_type::VARCHAR)
         {
             require(std::get<std::string>(v).size() <= col.max_length,

@@ -42,7 +42,8 @@ using namespace db::planner_detail;
 
 bool valid_type(data_type type)
 {
-    return type == data_type::INT || type == data_type::FLOAT || type == data_type::VARCHAR;
+    return type == data_type::INT || type == data_type::FLOAT ||
+           type == data_type::VARCHAR || type == data_type::DATE;
 }
 
 bool matches(const value& item, data_type type, bool nullable)
@@ -51,6 +52,8 @@ bool matches(const value& item, data_type type, bool nullable)
         return nullable;
     if (const auto* number = std::get_if<double>(&item))
         return type == data_type::FLOAT && std::isfinite(*number);
+    if (const auto* date = std::get_if<date_value>(&item))
+        return type == data_type::DATE && is_valid_date(*date);
     return (type == data_type::INT && std::holds_alternative<std::int32_t>(item)) ||
            (type == data_type::VARCHAR && std::holds_alternative<std::string>(item));
 }
@@ -293,7 +296,7 @@ struct plan_validator
             require(term.argument || fn == aggregate_function::count, "missing aggregate argument");
             const auto type = term.argument ? scalar(*term.argument).type : data_type::INT;
             if (fn == aggregate_function::average || fn == aggregate_function::sum)
-                require(type != data_type::VARCHAR, "aggregate requires a numeric argument");
+                require(type == data_type::INT || type == data_type::FLOAT, "aggregate requires a numeric argument");
             const auto result = fn == aggregate_function::count ? data_type::INT :
                                 fn == aggregate_function::average ? data_type::FLOAT : type;
             require(pos < out.size() && out[pos].type == result &&
@@ -1236,7 +1239,7 @@ query_id plan_builder::build_query(bound_select query, std::vector<bound_column>
                 arg_type = plan.queries[frame.id.value].at(*term.argument).output->get<scalar_output>().type;
             }
             if(fn == aggregate_function::average || fn == aggregate_function::sum)
-                require(arg_type != data_type::VARCHAR, "aggregate requires a numeric argument");
+                require(arg_type == data_type::INT || arg_type == data_type::FLOAT, "aggregate requires a numeric argument");
 
             const data_type res_type = fn == aggregate_function::count ? data_type::INT :
                                        fn == aggregate_function::average ? data_type::FLOAT : arg_type;

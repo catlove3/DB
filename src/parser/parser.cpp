@@ -561,6 +561,8 @@ node_ptr<type_specification> type_specification::from_parse(SQLParser::Type_Cont
         result = std::make_unique<integer_type>();
     else if(keyword == "FLOAT")
         result = std::make_unique<floating_type>();
+    else if(keyword == "DATE")
+        result = std::make_unique<date_type>();
     else if(keyword == "VARCHAR")
     {
         auto varchar = std::make_unique<varchar_type>();

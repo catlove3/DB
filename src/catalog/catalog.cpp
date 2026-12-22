@@ -101,7 +101,7 @@ namespace
     data_type get_type(const json& j)
     {
         return get_enum<data_type>(j,{{"INT",data_type::INT},{"FLOAT",data_type::FLOAT},
-                                     {"VARCHAR",data_type::VARCHAR}});
+                                     {"VARCHAR",data_type::VARCHAR},{"DATE",data_type::DATE}});
     }
 
     template<class T>
@@ -157,6 +157,13 @@ namespace
             }
             case data_type::VARCHAR:
                 return data.get<std::string>();
+            case data_type::DATE:
+            {
+                std::string text = data.get<std::string>();
+                std::optional<date_value> parsed = parse_date(text);
+                require_format(parsed.has_value(),"DATE default must be a valid YYYY-MM-DD date");
+                return *parsed;
+            }
         }
         throw db_error(error_code::invalid_format,"unknown default value type");
     }
@@ -277,6 +284,7 @@ namespace
             case data_type::INT: return "INT";
             case data_type::FLOAT: return "FLOAT";
             case data_type::VARCHAR: return "VARCHAR";
+            case data_type::DATE: return "DATE";
         }
         throw db_error(error_code::invalid_format,"unknown column type");
     }
@@ -292,6 +300,12 @@ namespace
             double number = std::get<double>(data);
             require_format(std::isfinite(number),"FLOAT default must be finite");
             return {{"type","FLOAT"},{"value",number}};
+        }
+        if(std::holds_alternative<date_value>(data))
+        {
+            date_value d = std::get<date_value>(data);
+            require_format(is_valid_date(d),"DATE default must be valid");
+            return {{"type","DATE"},{"value",format_date(d)}};
         }
         require_format(std::holds_alternative<std::string>(data),"invalid default variant");
         return {{"type","VARCHAR"},{"value",std::get<std::string>(data)}};
