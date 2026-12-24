@@ -527,6 +527,217 @@ namespace
         (void)codec.encode(key);
     }
 
+    // ---------- Zero-allocation raw-page helpers for hot B+ tree paths ----------
+
+    std::size_t compute_col_offsets(const std::vector<column_spec>& cols,
+                                    std::size_t* offsets, std::size_t cap) noexcept
+    {
+        std::size_t off = (cols.size() + 7u) / 8u;
+        const std::size_t n = cols.size() < cap ? cols.size() : cap;
+        for(std::size_t i = 0; i < n; ++i)
+        {
+            offsets[i] = off;
+            switch(cols[i].type)
+            {
+                case data_type::INT:
+                case data_type::DATE:
+                    off += 4;
+                    break;
+                case data_type::FLOAT:
+                    off += 8;
+                    break;
+                case data_type::VARCHAR:
+                    off += static_cast<std::size_t>(cols[i].max_length) + 2u;
+                    break;
+            }
+        }
+        return n;
+    }
+
+    int compare_raw_key_to_target(const std::byte* raw_key,
+                                  const index_key& target,
+                                  const std::vector<column_spec>& cols,
+                                  const std::size_t* col_offsets)
+    {
+        const std::size_t bitmap_bytes = (cols.size() + 7u) / 8u;
+        for(std::size_t b = 0; b < bitmap_bytes; ++b)
+        {
+            require(raw_key[b] == std::byte{0},
+                    error_code::invalid_format,
+                    "null bitmap nonzero in stored index key");
+        }
+        for(std::size_t i = 0; i < cols.size(); ++i)
+        {
+            const std::byte* ptr = raw_key + col_offsets[i];
+            switch(cols[i].type)
+            {
+                case data_type::INT:
+                {
+                    const std::uint32_t bits = read_u32(ptr);
+                    const std::int32_t lv = static_cast<std::int32_t>(bits);
+                    const std::int32_t rv = std::get<std::int32_t>(target[i]);
+                    if(lv < rv) return -1;
+                    if(lv > rv) return 1;
+                    break;
+                }
+                case data_type::DATE:
+                {
+                    const std::uint32_t bits = read_u32(ptr);
+                    require(bits <= 0x7fffffffu, error_code::invalid_format, "corrupt date in index key");
+                    const date_value lv{static_cast<std::int32_t>(bits)};
+                    require(is_valid_date(lv), error_code::invalid_format, "corrupt date in index key");
+                    const date_value rv = std::get<date_value>(target[i]);
+                    if(lv.encoded < rv.encoded) return -1;
+                    if(lv.encoded > rv.encoded) return 1;
+                    break;
+                }
+                case data_type::FLOAT:
+                {
+                    const std::uint64_t bits = read_u64(ptr);
+                    double lv = 0.0;
+                    std::memcpy(&lv, &bits, sizeof(lv));
+                    require(std::isfinite(lv), error_code::invalid_format, "non-finite float in index key");
+                    const double rv = std::get<double>(target[i]);
+                    if(lv < rv) return -1;
+                    if(lv > rv) return 1;
+                    break;
+                }
+                case data_type::VARCHAR:
+                {
+                    const std::uint16_t len = static_cast<std::uint16_t>(
+                        static_cast<std::uint16_t>(ptr[0]) |
+                        (static_cast<std::uint16_t>(ptr[1]) << 8));
+                    require(len <= cols[i].max_length,
+                            error_code::invalid_format,
+                            "corrupt varchar length in index key");
+                    const std::string_view lsv(reinterpret_cast<const char*>(ptr + 2), len);
+                    const std::string& rsv = std::get<std::string>(target[i]);
+                    const int cmp = lsv.compare(rsv);
+                    if(cmp < 0) return -1;
+                    if(cmp > 0) return 1;
+                    break;
+                }
+            }
+        }
+        return 0;
+    }
+
+    int compare_raw_entry_to_physical(const std::byte* entry_ptr,
+                                      std::uint32_t key_size,
+                                      const index_key& target_key,
+                                      rid target_id,
+                                      const std::vector<column_spec>& cols,
+                                      const std::size_t* col_offsets)
+    {
+        const int kc = compare_raw_key_to_target(entry_ptr, target_key, cols, col_offsets);
+        if(kc != 0)
+            return kc;
+        rid entry_id;
+        entry_id.pid = read_u64(entry_ptr + key_size);
+        entry_id.sid = read_u32(entry_ptr + key_size + 8);
+        if(entry_id.pid < target_id.pid) return -1;
+        if(entry_id.pid > target_id.pid) return 1;
+        if(entry_id.sid < target_id.sid) return -1;
+        if(entry_id.sid > target_id.sid) return 1;
+        return 0;
+    }
+
+    void validate_raw_header(const page& p,
+                             std::uint32_t node_capacity,
+                             page_id num_pages,
+                             Inode_type& kind,
+                             std::uint32_t& count,
+                             page_id& parent,
+                             page_id& prev,
+                             page_id& next)
+    {
+        require(read_u32(p.data() + node_magic_offset) == index_node_magic,
+                error_code::invalid_format,
+                "invalid index node magic");
+        const std::uint32_t raw_kind = read_u32(p.data() + node_kind_offset);
+        require(raw_kind == static_cast<std::uint32_t>(Inode_type::leaf) ||
+                raw_kind == static_cast<std::uint32_t>(Inode_type::internal) ||
+                raw_kind == static_cast<std::uint32_t>(Inode_type::free),
+                error_code::invalid_format,
+                "unknown index node kind");
+        kind = static_cast<Inode_type>(raw_kind);
+        count = read_u32(p.data() + node_count_offset);
+        require(read_u32(p.data() + node_reserved1_offset) == 0 &&
+                read_u64(p.data() + node_reserved2_offset) == 0,
+                error_code::invalid_format,
+                "nonzero reserved index node header bytes");
+        parent = read_u64(p.data() + node_parent_offset);
+        prev = read_u64(p.data() + node_previous_offset);
+        next = read_u64(p.data() + node_next_offset);
+        require(count <= node_capacity,
+                error_code::invalid_format,
+                "index node entry count exceeds capacity");
+        if(kind == Inode_type::internal)
+        {
+            require(parent == invalid_page_id || is_valid_node_page(parent, num_pages),
+                    error_code::invalid_format,
+                    "internal node parent out of range");
+            require(prev == invalid_page_id && next == invalid_page_id,
+                    error_code::invalid_format,
+                    "internal node must not have sibling links");
+        }
+        else if(kind == Inode_type::leaf)
+        {
+            require(parent == invalid_page_id || is_valid_node_page(parent, num_pages),
+                    error_code::invalid_format,
+                    "leaf node parent out of range");
+            require((prev == invalid_page_id || is_valid_node_page(prev, num_pages)) &&
+                    (next == invalid_page_id || is_valid_node_page(next, num_pages)),
+                    error_code::invalid_format,
+                    "leaf node sibling link out of range");
+        }
+    }
+
+    std::size_t raw_lower_bound_physical(const page& p,
+                                         std::uint32_t count,
+                                         std::uint32_t key_size,
+                                         const index_key& key,
+                                         rid id,
+                                         const std::vector<column_spec>& cols,
+                                         const std::size_t* col_offsets)
+    {
+        const std::size_t stride = static_cast<std::size_t>(key_size) + index_entry_overhead_bytes;
+        std::size_t lo = 0;
+        std::size_t hi = count;
+        while(lo < hi)
+        {
+            const std::size_t mid = lo + (hi - lo) / 2;
+            const std::byte* ptr = p.data() + index_node_header_bytes + mid * stride;
+            if(compare_raw_entry_to_physical(ptr, key_size, key, id, cols, col_offsets) < 0)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        return lo;
+    }
+
+    std::size_t raw_lower_bound_user_key(const page& p,
+                                         std::uint32_t count,
+                                         std::uint32_t key_size,
+                                         const index_key& key,
+                                         const std::vector<column_spec>& cols,
+                                         const std::size_t* col_offsets)
+    {
+        const std::size_t stride = static_cast<std::size_t>(key_size) + index_entry_overhead_bytes;
+        std::size_t lo = 0;
+        std::size_t hi = count;
+        while(lo < hi)
+        {
+            const std::size_t mid = lo + (hi - lo) / 2;
+            const std::byte* ptr = p.data() + index_node_header_bytes + mid * stride;
+            if(compare_raw_key_to_target(ptr, key, cols, col_offsets) < 0)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        return lo;
+    }
+
     // Validate index_range against codec columns. Return false if the range is
     // logically contradictory (valid empty range), true if it may match entries.
     bool validate_range(const index_range& range, const row_codec& codec)
@@ -1397,6 +1608,50 @@ page_id bplus_tree::find_leaf(const index_meta& meta, const index_key& key, rid 
 {
     const page_id num_pages = fm_.get_file(*fid_).get_num_pages();
     const std::size_t max_steps = static_cast<std::size_t>(num_pages - first_index_node_page);
+    const std::vector<column_spec>& cols = codec_.columns();
+    if(cols.size() <= 16)
+    {
+        std::size_t col_offsets[16];
+        compute_col_offsets(cols, col_offsets, 16);
+        const std::size_t stride = static_cast<std::size_t>(key_size_) + index_entry_overhead_bytes;
+
+        page_id curr_pid = meta.root;
+        page_id expected_parent = invalid_page_id;
+        for(std::size_t step = 0; step < max_steps; ++step)
+        {
+            const page_guard guard = bpm_.fetch_page(*fid_, curr_pid, access_type::read);
+            const page& p = *guard.view();
+            Inode_type kind = Inode_type::leaf;
+            std::uint32_t count = 0;
+            page_id parent = invalid_page_id;
+            page_id prev = invalid_page_id;
+            page_id next = invalid_page_id;
+            validate_raw_header(p, node_capacity_, num_pages, kind, count, parent, prev, next);
+            require(kind != Inode_type::free,
+                    error_code::invalid_format,
+                    "tree descent reached free page");
+            require(parent == expected_parent,
+                    error_code::invalid_format,
+                    "parent pointer mismatch during tree descent");
+            if(kind == Inode_type::leaf)
+                return curr_pid;
+
+            require(count > 0,
+                    error_code::invalid_format,
+                    "internal node has zero entries");
+            std::size_t r = raw_lower_bound_physical(p, count, key_size_, key, id, cols, col_offsets);
+            if(r == count)
+                r = count - 1;
+            const std::byte* chosen = p.data() + index_node_header_bytes + r * stride;
+            const page_id child_pid = read_u64(chosen + key_size_ + 12);
+            require(is_valid_node_page(child_pid, num_pages),
+                    error_code::invalid_format,
+                    "internal entry child page out of range");
+            expected_parent = curr_pid;
+            curr_pid = child_pid;
+        }
+        throw db_error(error_code::invalid_format, "cycle detected during B+ tree descent");
+    }
 
     page_id curr_pid = meta.root;
     page_id expected_parent = invalid_page_id;
@@ -1430,6 +1685,62 @@ bool bplus_tree::contains(const index_key& key) const
     require_ready(false);
     validate_full_key(key, codec_);
 
+    const std::vector<column_spec>& cols = codec_.columns();
+    if(cols.size() <= 16)
+    {
+        const index_meta meta = read_meta();
+        if(meta.entry_count == 0)
+            return false;
+
+        std::size_t col_offsets[16];
+        compute_col_offsets(cols, col_offsets, 16);
+        const page_id num_pages = fm_.get_file(*fid_).get_num_pages();
+        const std::size_t max_steps = static_cast<std::size_t>(num_pages - first_index_node_page);
+        const std::size_t stride = static_cast<std::size_t>(key_size_) + index_entry_overhead_bytes;
+
+        page_id curr_pid = meta.root;
+        page_id expected_parent = invalid_page_id;
+        for(std::size_t step = 0; step < max_steps; ++step)
+        {
+            const page_guard guard = bpm_.fetch_page(*fid_, curr_pid, access_type::read);
+            const page& p = *guard.view();
+            Inode_type kind = Inode_type::leaf;
+            std::uint32_t count = 0;
+            page_id parent = invalid_page_id;
+            page_id prev = invalid_page_id;
+            page_id next = invalid_page_id;
+            validate_raw_header(p, node_capacity_, num_pages, kind, count, parent, prev, next);
+            require(kind != Inode_type::free,
+                    error_code::invalid_format,
+                    "tree descent reached free page");
+            require(parent == expected_parent,
+                    error_code::invalid_format,
+                    "parent pointer mismatch during contains");
+            if(kind == Inode_type::leaf)
+            {
+                const std::size_t r = raw_lower_bound_user_key(p, count, key_size_, key, cols, col_offsets);
+                if(r < count)
+                {
+                    const std::byte* ptr = p.data() + index_node_header_bytes + r * stride;
+                    return compare_raw_key_to_target(ptr, key, cols, col_offsets) == 0;
+                }
+                return false;
+            }
+            require(count > 0, error_code::invalid_format, "internal node has zero entries");
+            const std::size_t r = raw_lower_bound_user_key(p, count, key_size_, key, cols, col_offsets);
+            if(r == count)
+                return false;
+            const std::byte* chosen = p.data() + index_node_header_bytes + r * stride;
+            const page_id child_pid = read_u64(chosen + key_size_ + 12);
+            require(is_valid_node_page(child_pid, num_pages),
+                    error_code::invalid_format,
+                    "internal entry child page out of range");
+            expected_parent = curr_pid;
+            curr_pid = child_pid;
+        }
+        throw db_error(error_code::invalid_format, "cycle detected during B+ tree contains");
+    }
+
     index_range range;
     range.equality_prefix = key;
     index_cursor cursor = scan(std::move(range));
@@ -1444,6 +1755,29 @@ bool bplus_tree::contains(const index_key& key, rid id) const
 
     const index_meta meta = read_meta();
     const page_id leaf_pid = find_leaf(meta, key, id);
+    const std::vector<column_spec>& cols = codec_.columns();
+    if(cols.size() <= 16)
+    {
+        std::size_t col_offsets[16];
+        compute_col_offsets(cols, col_offsets, 16);
+        const page_id num_pages = fm_.get_file(*fid_).get_num_pages();
+        const std::size_t stride = static_cast<std::size_t>(key_size_) + index_entry_overhead_bytes;
+        const page_guard guard = bpm_.fetch_page(*fid_, leaf_pid, access_type::read);
+        const page& p = *guard.view();
+        Inode_type kind = Inode_type::leaf;
+        std::uint32_t count = 0;
+        page_id parent = invalid_page_id;
+        page_id prev = invalid_page_id;
+        page_id next = invalid_page_id;
+        validate_raw_header(p, node_capacity_, num_pages, kind, count, parent, prev, next);
+        require(kind == Inode_type::leaf, error_code::invalid_format, "expected leaf node");
+        const std::size_t r = raw_lower_bound_physical(p, count, key_size_, key, id, cols, col_offsets);
+        if(r >= count)
+            return false;
+        const std::byte* ptr = p.data() + index_node_header_bytes + r * stride;
+        return compare_raw_entry_to_physical(ptr, key_size_, key, id, cols, col_offsets) == 0;
+    }
+
     const Inode leaf = read_node(leaf_pid);
     const std::size_t r = leaf.lower_bound(key, id);
     return r < leaf.entries.size() &&
@@ -1765,11 +2099,133 @@ void bplus_tree::solve_overflow(index_meta& meta, page_id pid, Inode overflowed)
 void bplus_tree::insert(const index_key& key, rid id)
 {
     require_ready(true);
-    validate_full_key(key, codec_);
+    const std::vector<column_spec>& cols = codec_.columns();
+    require(key.size() == cols.size(),
+            error_code::invalid_argument,
+            "index key column count does not match codec");
+    for(std::size_t i = 0; i < cols.size(); ++i)
+        validate_value_for_column(key[i], cols[i], true);
+    const record_bytes encoded_key = codec_.encode(key);
     valid_rid(id);
 
     index_meta meta = read_meta();
     const page_id leaf_pid = find_leaf(meta, key, id);
+
+    // Zero-allocation in-place fast path when leaf does not overflow.
+    if(cols.size() <= 16)
+    {
+        std::size_t col_offsets[16];
+        compute_col_offsets(cols, col_offsets, 16);
+        const page_id num_pages = fm_.get_file(*fid_).get_num_pages();
+        const std::size_t stride = static_cast<std::size_t>(key_size_) + index_entry_overhead_bytes;
+
+        bool did_fast_insert = false;
+        bool need_refresh_max = false;
+        page_id leaf_parent = invalid_page_id;
+        {
+            page_guard guard = bpm_.fetch_page(*fid_, leaf_pid, access_type::write);
+            const page& cp = *guard.view();
+            Inode_type kind = Inode_type::leaf;
+            std::uint32_t count = 0;
+            page_id prev = invalid_page_id;
+            page_id next = invalid_page_id;
+            validate_raw_header(cp, node_capacity_, num_pages, kind, count, leaf_parent, prev, next);
+            require(kind == Inode_type::leaf, error_code::invalid_format, "expected leaf node on insert");
+            if(count < node_capacity_)
+            {
+                const std::size_t r = raw_lower_bound_physical(cp, count, key_size_, key, id, cols, col_offsets);
+                if(r < count)
+                {
+                    const std::byte* ptr = cp.data() + index_node_header_bytes + r * stride;
+                    if(compare_raw_entry_to_physical(ptr, key_size_, key, id, cols, col_offsets) == 0)
+                        throw db_error(error_code::internal_error, "duplicate physical index entry");
+                }
+
+                // Physical mutation begins.
+                try
+                {
+                    page& p = *guard.get();
+                    std::byte* slot_ptr = p.data() + index_node_header_bytes + r * stride;
+                    if(r < count)
+                        std::memmove(slot_ptr + stride, slot_ptr, (count - r) * stride);
+                    std::memcpy(slot_ptr, encoded_key.data(), key_size_);
+                    write_u64(slot_ptr + key_size_, id.pid);
+                    write_u32(slot_ptr + key_size_ + 8, id.sid);
+                    write_u64(slot_ptr + key_size_ + 12, invalid_page_id);
+                    write_u32(p.data() + node_count_offset, count + 1);
+                    did_fast_insert = true;
+                    need_refresh_max = (r == count && leaf_parent != invalid_page_id);
+                }
+                catch(...)
+                {
+                    state_ = tree_state::failed;
+                    throw;
+                }
+            }
+        }
+
+        if(did_fast_insert)
+        {
+            try
+            {
+                if(need_refresh_max)
+                {
+                    const std::size_t max_steps = static_cast<std::size_t>(num_pages - first_index_node_page);
+                    page_id curr_pid = leaf_pid;
+                    page_id parent_pid = leaf_parent;
+                    for(std::size_t step = 0; parent_pid != invalid_page_id; ++step)
+                    {
+                        require(step < max_steps,
+                                error_code::invalid_format,
+                                "parent cycle detected while refreshing max key");
+                        page_guard pguard = bpm_.fetch_page(*fid_, parent_pid, access_type::write);
+                        const page& cpp = *pguard.view();
+                        Inode_type pkind = Inode_type::internal;
+                        std::uint32_t pcount = 0;
+                        page_id grand_parent = invalid_page_id;
+                        page_id pprev = invalid_page_id;
+                        page_id pnext = invalid_page_id;
+                        validate_raw_header(cpp, node_capacity_, num_pages, pkind, pcount, grand_parent, pprev, pnext);
+                        require(pkind == Inode_type::internal,
+                                error_code::invalid_format,
+                                "child parent pointer targets non-internal node");
+                        std::size_t r = pcount;
+                        for(std::size_t i = pcount; i-- > 0;)
+                        {
+                            const std::byte* eptr = cpp.data() + index_node_header_bytes + i * stride;
+                            if(read_u64(eptr + key_size_ + 12) == curr_pid)
+                            {
+                                r = i;
+                                break;
+                            }
+                        }
+                        require(r < pcount,
+                                error_code::invalid_format,
+                                "child page missing from parent entries");
+                        page& pp = *pguard.get();
+                        std::byte* eptr = pp.data() + index_node_header_bytes + r * stride;
+                        std::memcpy(eptr, encoded_key.data(), key_size_);
+                        write_u64(eptr + key_size_, id.pid);
+                        write_u32(eptr + key_size_ + 8, id.sid);
+
+                        if(r + 1 < pcount)
+                            break;
+                        curr_pid = parent_pid;
+                        parent_pid = grand_parent;
+                    }
+                }
+                ++meta.entry_count;
+                write_meta(meta);
+                return;
+            }
+            catch(...)
+            {
+                state_ = tree_state::failed;
+                throw;
+            }
+        }
+    }
+
     Inode leaf = read_node(leaf_pid);
     const std::size_t r = leaf.lower_bound(key, id);
     if(r < leaf.entries.size() &&
