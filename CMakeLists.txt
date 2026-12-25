@@ -54,7 +54,7 @@ target_include_directories(nlohmann_json SYSTEM INTERFACE
 
 add_library(db_catalog STATIC src/catalog/catalog.cpp)
 target_include_directories(db_catalog PUBLIC "${PROJECT_SOURCE_DIR}/include")
-target_link_libraries(db_catalog PUBLIC db_record PRIVATE nlohmann_json::nlohmann_json)
+target_link_libraries(db_catalog PUBLIC db_index PRIVATE nlohmann_json::nlohmann_json)
 idbs_configure_target(db_catalog)
 
 # Computation graph, validation, and optimizer passes. Execution is connected in a later stage.

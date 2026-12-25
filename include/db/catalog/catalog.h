@@ -1,6 +1,7 @@
 #pragma once
 
 #include <db/common/types.h>
+#include <db/index/index.h>
 #include <db/record/record.h>
 #include <filesystem>
 #include <unordered_map>
@@ -161,12 +162,43 @@ struct create_table_request
 {
     std::string name;
     std::vector<column_definition> columns;
-    // Until constraint support is implemented, reject these with feature_unsupported.
     std::optional<primary_key_definition> primary_key;
     std::vector<foreign_key_definition> foreign_keys;
 };
 
+struct index_info
+{
+    table_id table = invalid_table_id;
+    std::string table_name;
+    index_schema index;
+};
+
+struct create_index_request
+{
+    table_id table = invalid_table_id;
+    std::vector<column_id> columns;
+    std::optional<std::string> name;
+    bool unique = false;
+};
+
+struct primary_key_request
+{
+    table_id table = invalid_table_id;
+    std::vector<column_id> columns;
+    std::optional<std::string> name;
+};
+
+struct foreign_key_request
+{
+    table_id child_table = invalid_table_id;
+    std::vector<column_id> child_columns;
+    table_id parent_table = invalid_table_id;
+    std::vector<column_id> parent_columns;
+    std::optional<std::string> name;
+};
+
 table_schema from_definition(const create_table_request& request,database_catalog& database);
+row_codec make_index_codec(const table_schema& table,const std::vector<column_id>& columns);
 
 class catalog_store
 {
@@ -202,6 +234,8 @@ public:
     record_file& records() const;
     const row_codec& codec() const;
     const table_schema& schema() const;
+    bplus_tree& index(index_id id) const;
+    bool has_index(index_id id) const;
     bool valid() const noexcept;
     void release() noexcept;
 
@@ -253,6 +287,22 @@ public:
     table_lease open_table(table_id id);
     void close();
 
+};
+
+class ddl_service
+{
+private:
+    database_manager& manager_;
+public:
+    explicit ddl_service(database_manager& manager) noexcept;
+
+    index_id create_index(const create_index_request& request,statement_context& ctx);
+    void drop_index(table_id table,index_id index,statement_context& ctx);
+    constraint_id add_primary_key(const primary_key_request& request,statement_context& ctx);
+    void drop_primary_key(table_id table,std::optional<std::string> name,statement_context& ctx);
+    constraint_id add_foreign_key(const foreign_key_request& request,statement_context& ctx);
+    void drop_foreign_key(table_id table,constraint_id constraint,statement_context& ctx);
+    std::vector<index_info> list_indexes() const;
 };
 
 }

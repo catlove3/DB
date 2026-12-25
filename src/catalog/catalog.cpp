@@ -26,8 +26,10 @@ struct database_manager::opened_table
 {
     table_schema schema;
     file_id fid = 0;
+    bool heap_open = false;
     std::unique_ptr<record_file> records;
     std::unique_ptr<row_codec> codec;
+    std::unordered_map<index_id,std::unique_ptr<bplus_tree>> indexes;
     std::size_t lease_count = 0;
 };
 
@@ -790,6 +792,73 @@ namespace
         }
         return columns;
     }
+
+    std::vector<std::size_t> key_ordinals(const table_schema& table,const std::vector<column_id>& columns)
+    {
+        if(columns.empty())
+            throw db_error(error_code::invalid_argument,"empty index key column list");
+        std::vector<std::size_t> ordinals;
+        ordinals.reserve(columns.size());
+        std::set<column_id> seen;
+        for(column_id id : columns)
+        {
+            std::vector<column_schema>::const_iterator found =
+                std::find_if(table.columns.begin(),table.columns.end(),
+                             [&](const column_schema& column){return column.id == id;});
+            if(found == table.columns.end())
+                throw db_error(error_code::object_not_found,"key column does not exist");
+            if(!seen.insert(id).second)
+                throw db_error(error_code::invalid_argument,"duplicate column in key");
+            ordinals.push_back(static_cast<std::size_t>(found - table.columns.begin()));
+        }
+        return ordinals;
+    }
+
+    std::optional<index_key> extract_key_values(const row& values,const std::vector<std::size_t>& ordinals)
+    {
+        index_key key;
+        key.reserve(ordinals.size());
+        for(std::size_t ord : ordinals)
+        {
+            if(ord >= values.size())
+                throw db_error(error_code::internal_error,"key ordinal out of range");
+            if(std::holds_alternative<std::monostate>(values[ord]))
+                return std::nullopt;
+            key.push_back(values[ord]);
+        }
+        return key;
+    }
+
+    std::string unique_internal_index_name(const table_schema& table,const std::string& preferred,index_id id)
+    {
+        auto exists = [&](const std::string& candidate)
+        {
+            for(const index_schema& idx : table.indexes)
+                if(idx.name == candidate)
+                    return true;
+            return false;
+        };
+        if(!exists(preferred))
+            return preferred;
+        std::string alt = "__idx_" + std::to_string(id);
+        std::size_t suffix = 0;
+        while(exists(alt))
+            alt = "__idx_" + std::to_string(id) + "_" + std::to_string(++suffix);
+        return alt;
+    }
+}
+
+row_codec make_index_codec(const table_schema& table,const std::vector<column_id>& columns)
+{
+    std::vector<std::size_t> ordinals = key_ordinals(table,columns);
+    std::vector<column_spec> specs;
+    specs.reserve(ordinals.size());
+    for(std::size_t ord : ordinals)
+    {
+        const column_schema& col = table.columns[ord];
+        specs.push_back({col.type,col.max_length,false});
+    }
+    return row_codec(std::move(specs));
 }
 
 /*
@@ -1270,17 +1339,36 @@ database_manager::~database_manager() noexcept
 {
     for(const std::pair<const table_id,std::unique_ptr<opened_table>>& it : open_tables_)
     {
-        try
+        for(const std::pair<const index_id,std::unique_ptr<bplus_tree>>& idx : it.second->indexes)
         {
-            bpm_.close_file(it.second->fid);
+            try
+            {
+                if(idx.second && idx.second->is_open())
+                    idx.second->close();
+            }
+            catch(...)
+            {
+                std::fprintf(
+                    stderr,
+                    "[WARN] Failed to close index %llu during database manager destruction.\n",
+                    static_cast<unsigned long long>(idx.first)
+                );
+            }
         }
-        catch(...)
+        if(it.second->heap_open)
         {
-            std::fprintf(
-                stderr,
-                "[WARN] Failed to close file %llu during database manager destruction.\n",
-                (unsigned long long)(it.second->fid)
-            );
+            try
+            {
+                bpm_.close_file(it.second->fid);
+            }
+            catch(...)
+            {
+                std::fprintf(
+                    stderr,
+                    "[WARN] Failed to close file %llu during database manager destruction.\n",
+                    (unsigned long long)(it.second->fid)
+                );
+            }
         }
     }
 }
@@ -1406,26 +1494,55 @@ void database_manager::close_table(table_id id)
     if(found->second->lease_count != 0)
         throw db_error(error_code::resource_busy,"table still has active leases");
 
-    try
+    std::exception_ptr first_error;
+    for(auto it = found->second->indexes.begin();it != found->second->indexes.end();)
     {
-        bpm_.close_file(found->second->fid);
-    }
-    catch(...)
-    {
-        // A system close can report failure after the handle has been removed.
-        // Keep the table for retry only while the file manager still owns it.
         try
         {
-            fm_.get_file(found->second->fid);
+            if(it->second && it->second->is_open())
+                it->second->close();
+            it = found->second->indexes.erase(it);
         }
-        catch(const db_error& error)
+        catch(...)
         {
-            if(error.code() == error_code::invalid_file_handle)
-                open_tables_.erase(found);
+            if(!first_error)
+                first_error = std::current_exception();
+            if(!it->second || !it->second->is_open())
+                it = found->second->indexes.erase(it);
+            else
+                ++it;
         }
-        throw;
     }
-    open_tables_.erase(found);
+
+    if(found->second->heap_open)
+    {
+        try
+        {
+            bpm_.close_file(found->second->fid);
+            found->second->heap_open = false;
+        }
+        catch(...)
+        {
+            if(!first_error)
+                first_error = std::current_exception();
+            // A system close can report failure after the handle has been removed.
+            // Keep the table for retry only while the file manager still owns it.
+            try
+            {
+                fm_.get_file(found->second->fid);
+            }
+            catch(const db_error& error)
+            {
+                if(error.code() == error_code::invalid_file_handle)
+                    found->second->heap_open = false;
+            }
+        }
+    }
+
+    if(!found->second->heap_open && found->second->indexes.empty())
+        open_tables_.erase(found);
+    if(first_error)
+        std::rethrow_exception(first_error);
 }
 
 
@@ -1492,20 +1609,27 @@ table_id database_manager::create_table(const create_table_request& request,stat
             "attempting to create tables that has already exists"
         );
 
-    if(request.primary_key || !request.foreign_keys.empty())
-        throw db_error(error_code::feature_unsupported,"constraint indexes are not implemented yet");
-
     database_catalog updated_database = *current_;
     table_schema new_schema = from_definition(request,updated_database);
     table_id new_table_id = new_schema.id;
     row_codec codec(column_specs(new_schema));
+    std::vector<row_codec> index_codecs;
+    index_codecs.reserve(new_schema.indexes.size());
+    for(const index_schema& idx : new_schema.indexes)
+    {
+        row_codec idx_codec = make_index_codec(new_schema,idx.columns);
+        (void)bplus_tree::natural_capacity(idx_codec.record_size());
+        index_codecs.push_back(std::move(idx_codec));
+    }
+
     path directory = checked_path(store_.data_root(),path("databases") / std::to_string(updated_database.id));
     path file = checked_path(directory,new_schema.heap_path);
     std::string filename = file.string();
-    updated_database.tables.push_back(std::move(new_schema));
 
     std::filesystem::create_directories(file.parent_path());
+    std::vector<std::string> created_files;
     fm_.create_file(filename);
+    created_files.push_back(filename);
     std::optional<file_id> fid;
     try
     {
@@ -1513,6 +1637,18 @@ table_id database_manager::create_table(const create_table_request& request,stat
         record_file::initialize(fm_,bpm_,*fid,codec.record_size());
         bpm_.close_file(*fid);
         fid.reset();
+
+        for(std::size_t i = 0;i < new_schema.indexes.size();++i)
+        {
+            index_schema& idx = new_schema.indexes[i];
+            path idx_file = checked_path(directory,idx.file_path);
+            std::filesystem::create_directories(idx_file.parent_path());
+            bplus_tree::initialize(fm_,bpm_,idx_file,index_codecs[i]);
+            created_files.push_back(idx_file.string());
+            idx.state = index_state::ready;
+        }
+
+        updated_database.tables.push_back(std::move(new_schema));
         store_.save_database(updated_database);
     }
     catch(...)
@@ -1536,15 +1672,17 @@ table_id database_manager::create_table(const create_table_request& request,stat
                              static_cast<unsigned long long>(new_table_id));
             }
         }
-        try
+        for(auto it = created_files.rbegin();it != created_files.rend();++it)
         {
-            // remove_file refuses to unlink a file that is still registered as open.
-            fm_.remove_file(filename);
-        }
-        catch(...)
-        {
-            std::fprintf(stderr,"[WARN] Failed to remove unpublished table %llu.\n",
-                         static_cast<unsigned long long>(new_table_id));
+            try
+            {
+                // remove_file refuses to unlink a file that is still registered as open.
+                fm_.remove_file(*it);
+            }
+            catch(...)
+            {
+                std::fprintf(stderr,"[WARN] Failed to remove unpublished file %s.\n",it->c_str());
+            }
         }
         throw;
     }
@@ -1604,20 +1742,27 @@ table_lease database_manager::open_table(table_id id)
     // Allocate the registry entry before acquiring the file; retain it if cleanup needs retry.
     opened_table& opened = *table;
     open_tables_.emplace(id,std::move(table));
-    bool file_opened = false;
     try
     {
         opened.fid = fm_.open_file(filename);
-        file_opened = true;
+        opened.heap_open = true;
         opened.records = std::make_unique<record_file>(fm_,bpm_,opened.fid);
         if(opened.records->record_size() != opened.codec->record_size())
             throw db_error(error_code::invalid_format,"heap record size does not match table schema");
+        for(const index_schema& idx : opened.schema.indexes)
+        {
+            if(idx.state != index_state::ready)
+                continue;
+            path idx_path = checked_path(directory,idx.file_path);
+            row_codec idx_codec = make_index_codec(opened.schema,idx.columns);
+            opened.indexes.emplace(idx.id,std::make_unique<bplus_tree>(fm_,bpm_,idx_path,std::move(idx_codec)));
+        }
         opened.lease_count = 1;
     }
     catch(...)
     {
         opened.records.reset();
-        if(file_opened)
+        if(opened.heap_open || !opened.indexes.empty())
         {
             try
             {
@@ -1752,6 +1897,27 @@ const table_schema& table_lease::schema() const
         throw db_error(error_code::invalid_argument,"table lease has been released or moved");
     const database_manager& manager = *manager_;
     return manager.require_open_table(table_).schema;
+}
+
+bplus_tree& table_lease::index(index_id id) const
+{
+    if(!valid())
+        throw db_error(error_code::invalid_argument,"table lease has been released or moved");
+    database_manager::opened_table& opened = manager_->require_open_table(table_);
+    auto found = opened.indexes.find(id);
+    if(found == opened.indexes.end() || !found->second)
+        throw db_error(error_code::object_not_found,"index is not open on this table");
+    return *found->second;
+}
+
+bool table_lease::has_index(index_id id) const
+{
+    if(!valid())
+        throw db_error(error_code::invalid_argument,"table lease has been released or moved");
+    const database_manager& manager = *manager_;
+    const database_manager::opened_table& opened = manager.require_open_table(table_);
+    auto found = opened.indexes.find(id);
+    return found != opened.indexes.end() && found->second != nullptr;
 }
 
 bool table_lease::valid() const noexcept
