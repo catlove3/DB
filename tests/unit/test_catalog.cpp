@@ -804,12 +804,6 @@ namespace
         }
         expect_error(error_code::object_exists,[&]{manager.create_table(request,ctx);});
         request.name = "other";
-        request.primary_key = primary_key_definition{{"id"},std::nullopt};
-        expect_error(error_code::feature_unsupported,[&]{manager.create_table(request,ctx);});
-        request.primary_key.reset();
-        request.foreign_keys = {{{"id"},"student",{"id"},std::nullopt}};
-        expect_error(error_code::feature_unsupported,[&]{manager.create_table(request,ctx);});
-        request.foreign_keys.clear();
 
         fs::path next_heap = tmp.path / "databases/1/tables/2.heap";
         write_text(next_heap,"keep");
@@ -829,6 +823,40 @@ namespace
 #endif
         CHECK(manager.create_table(request,ctx) == 2);
         CHECK(store.load_database(id).tables.size() == 2);
+
+        // Create tables with primary and foreign keys and verify READY indexes + ddl_service.
+        create_table_request parent_req;
+        parent_req.name = "parent_pk";
+        parent_req.columns = {{"id",data_type::INT,0,false,false,{}},{"val",data_type::INT,0,true,false,{}}};
+        parent_req.primary_key = primary_key_definition{{"id"},std::nullopt};
+        table_id parent_tid = manager.create_table(parent_req,ctx);
+        table_schema parent_schema = manager.describe_table(parent_tid);
+        CHECK(parent_schema.primary_key.has_value());
+        CHECK(parent_schema.indexes.size() == 1 && parent_schema.indexes[0].state == index_state::ready);
+
+        create_table_request child_req;
+        child_req.name = "child_fk";
+        child_req.columns = {{"id",data_type::INT,0,false,false,{}},{"pid",data_type::INT,0,true,false,{}}};
+        child_req.primary_key = primary_key_definition{{"id"},std::nullopt};
+        child_req.foreign_keys = {{{"pid"},"parent_pk",{"id"},std::string("fk_p")}};
+        table_id child_tid = manager.create_table(child_req,ctx);
+        table_schema child_schema = manager.describe_table(child_tid);
+        CHECK(child_schema.foreign_keys.size() == 1 && child_schema.indexes.size() == 2);
+
+        ddl_service ddl(manager);
+        index_id explicit_iid = ddl.create_index({parent_tid,{parent_schema.columns[1].id},std::string("idx_val"),false},ctx);
+        CHECK(ddl.list_indexes().size() == 4);
+        ddl.drop_index(parent_tid,explicit_iid,ctx);
+        CHECK(ddl.list_indexes().size() == 3);
+        ddl.drop_foreign_key(child_tid,child_schema.foreign_keys[0].id,ctx);
+        ddl.drop_primary_key(parent_tid,std::nullopt,ctx);
+        CHECK(!manager.describe_table(parent_tid).primary_key.has_value());
+        (void)ddl.add_primary_key({parent_tid,{parent_schema.columns[0].id},std::string("pk_parent")},ctx);
+        CHECK(manager.describe_table(parent_tid).primary_key.has_value());
+        manager.drop_table(child_tid,ctx);
+        manager.drop_table(parent_tid,ctx);
+        manager.close();
+        bpm.shutdown();
     }
 
     struct manager_fixture

@@ -1934,4 +1934,466 @@ void table_lease::release() noexcept
     table_ = invalid_table_id;
 }
 
+/*
+    CLASS : DDL SERVICE
+    docs:
+        Borrow database_manager and mutate index/constraint definitions safely.
+        All ADD operations validate existing rows and build new B+ tree files
+        before closing cached table handles and publishing catalog metadata.
+        DROP operations check dependencies and active leases, publish updated
+        catalog metadata, and then remove physical index files.
+*/
+
+ddl_service::ddl_service(database_manager& manager) noexcept : manager_(manager) {}
+
+index_id ddl_service::create_index(const create_index_request& request,statement_context& ctx)
+{
+    ctx.set_state(statement_phase::preparing,0,std::nullopt,std::nullopt);
+    const database_catalog& database = manager_.require_database();
+    std::optional<std::size_t> position = manager_.find_table(request.table);
+    if(!position)
+        throw db_error(error_code::object_not_found,"table does not exist");
+
+    auto open_it = manager_.open_tables_.find(request.table);
+    if(open_it != manager_.open_tables_.end() && open_it->second->lease_count != 0)
+        throw db_error(error_code::resource_busy,"table has active leases");
+
+    database_catalog updated_database = database;
+    table_schema& table = updated_database.tables[*position];
+    std::vector<std::size_t> ordinals = key_ordinals(table,request.columns);
+    row_codec idx_codec = make_index_codec(table,request.columns);
+    (void)bplus_tree::natural_capacity(idx_codec.record_size());
+
+    index_id new_id = allocate_object_id(updated_database.next_object_id);
+    std::string idx_name = request.name.value_or(
+        (request.unique ? "uq_" : "idx_") + std::to_string(new_id));
+    check_definition_name(idx_name);
+    for(const index_schema& existing : table.indexes)
+        if(existing.name == idx_name)
+            throw db_error(error_code::object_exists,"index name already exists");
+
+    index_schema idx_schema;
+    idx_schema.id = new_id;
+    idx_schema.name = idx_name;
+    idx_schema.columns = request.columns;
+    idx_schema.origin = request.unique ? index_origin::unique : index_origin::explicit_index;
+    idx_schema.null_policy = index_null_policy::skip_nulls;
+    idx_schema.state = index_state::ready;
+    idx_schema.file_path = path("indexes") / (std::to_string(new_id) + ".bpt");
+
+    path directory = checked_path(manager_.store_.data_root(),
+                                  path("databases") / std::to_string(updated_database.id));
+    path idx_path = checked_path(directory,idx_schema.file_path);
+    std::filesystem::create_directories(idx_path.parent_path());
+
+    bool created_file = false;
+    try
+    {
+        bplus_tree::initialize(manager_.fm_,manager_.bpm_,idx_path,idx_codec);
+        created_file = true;
+
+        {
+            bplus_tree tree(manager_.fm_,manager_.bpm_,idx_path,idx_codec);
+            table_lease lease = manager_.open_table(request.table);
+            record_scan scan = lease.records().scan();
+            while(std::optional<scan_item> item = scan.next())
+            {
+                row values = lease.codec().decode(item->bytes);
+                std::optional<index_key> key = extract_key_values(values,ordinals);
+                if(!key)
+                    continue;
+                if(request.unique && tree.contains(*key))
+                    throw db_error(error_code::duplicate_key,"duplicate key while creating unique index");
+                tree.insert(*key,item->id);
+            }
+            tree.check_tree();
+            tree.close();
+        }
+
+        if(manager_.open_tables_.find(request.table) != manager_.open_tables_.end())
+            manager_.close_table(request.table);
+
+        table.indexes.push_back(std::move(idx_schema));
+        manager_.store_.save_database(updated_database);
+    }
+    catch(...)
+    {
+        if(created_file)
+        {
+            try
+            {
+                manager_.fm_.remove_file(idx_path.string());
+            }
+            catch(...)
+            {
+                std::fprintf(stderr,"[WARN] Failed to remove unpublished index %llu.\n",
+                             static_cast<unsigned long long>(new_id));
+            }
+        }
+        throw;
+    }
+
+    ctx.phase = statement_phase::metadata_published;
+    manager_.current_ = std::move(updated_database);
+    return new_id;
+}
+
+void ddl_service::drop_index(table_id table_id_val,index_id index_id_val,statement_context& ctx)
+{
+    ctx.set_state(statement_phase::preparing,0,std::nullopt,std::nullopt);
+    const database_catalog& database = manager_.require_database();
+    std::optional<std::size_t> position = manager_.find_table(table_id_val);
+    if(!position)
+        throw db_error(error_code::object_not_found,"table does not exist");
+
+    database_catalog updated_database = database;
+    table_schema& table = updated_database.tables[*position];
+    auto idx_it = std::find_if(table.indexes.begin(),table.indexes.end(),
+                               [&](const index_schema& idx){return idx.id == index_id_val;});
+    if(idx_it == table.indexes.end())
+        throw db_error(error_code::object_not_found,"index does not exist");
+    if(idx_it->origin != index_origin::explicit_index && idx_it->origin != index_origin::unique)
+        throw db_error(error_code::dependency_exists,"cannot drop constraint-owned index directly");
+
+    path directory = checked_path(manager_.store_.data_root(),
+                                  path("databases") / std::to_string(database.id));
+    std::string idx_file = checked_path(directory,idx_it->file_path).string();
+
+    if(manager_.open_tables_.find(table_id_val) != manager_.open_tables_.end())
+        manager_.close_table(table_id_val);
+
+    table.indexes.erase(idx_it);
+    manager_.store_.save_database(updated_database);
+    ctx.phase = statement_phase::metadata_published;
+    manager_.current_ = std::move(updated_database);
+    manager_.fm_.remove_file(idx_file);
+}
+
+constraint_id ddl_service::add_primary_key(const primary_key_request& request,statement_context& ctx)
+{
+    ctx.set_state(statement_phase::preparing,0,std::nullopt,std::nullopt);
+    const database_catalog& database = manager_.require_database();
+    std::optional<std::size_t> position = manager_.find_table(request.table);
+    if(!position)
+        throw db_error(error_code::object_not_found,"table does not exist");
+
+    const table_schema& current_table = database.tables[*position];
+    if(current_table.primary_key.has_value())
+        throw db_error(error_code::primary_key_definition,"table already has a primary key");
+
+    auto open_it = manager_.open_tables_.find(request.table);
+    if(open_it != manager_.open_tables_.end() && open_it->second->lease_count != 0)
+        throw db_error(error_code::resource_busy,"table has active leases");
+
+    database_catalog updated_database = database;
+    table_schema& table = updated_database.tables[*position];
+    std::vector<std::size_t> ordinals = key_ordinals(table,request.columns);
+    row_codec idx_codec = make_index_codec(table,request.columns);
+    (void)bplus_tree::natural_capacity(idx_codec.record_size());
+
+    constraint_id cid = allocate_object_id(updated_database.next_object_id);
+    index_id iid = allocate_object_id(updated_database.next_object_id);
+    std::string pk_name = request.name.value_or("pk_" + std::to_string(cid));
+    check_definition_name(pk_name);
+    for(const foreign_key_schema& fk : table.foreign_keys)
+        if(fk.name == pk_name)
+            throw db_error(error_code::object_exists,"constraint name already exists");
+
+    // Verify existing defaults remain valid under effective NOT NULL for PK columns.
+    primary_key_schema pk_schema;
+    pk_schema.id = cid;
+    pk_schema.name = pk_name;
+    pk_schema.columns = request.columns;
+    pk_schema.index = iid;
+
+    index_schema idx_schema = make_constraint_index(iid,request.columns,index_origin::primary_key);
+    idx_schema.name = unique_internal_index_name(table,idx_schema.name,iid);
+    idx_schema.state = index_state::ready;
+
+    table_schema probe_schema = table;
+    probe_schema.primary_key = pk_schema;
+    std::vector<column_spec> new_specs = column_specs(probe_schema);
+    for(std::size_t i = 0;i < probe_schema.columns.size();++i)
+    {
+        if(probe_schema.columns[i].has_default)
+        {
+            row_codec default_codec({new_specs[i]});
+            default_codec.encode({probe_schema.columns[i].default_value});
+        }
+    }
+
+    path directory = checked_path(manager_.store_.data_root(),
+                                  path("databases") / std::to_string(updated_database.id));
+    path idx_path = checked_path(directory,idx_schema.file_path);
+    std::filesystem::create_directories(idx_path.parent_path());
+
+    bool created_file = false;
+    try
+    {
+        bplus_tree::initialize(manager_.fm_,manager_.bpm_,idx_path,idx_codec);
+        created_file = true;
+
+        {
+            bplus_tree tree(manager_.fm_,manager_.bpm_,idx_path,idx_codec);
+            table_lease lease = manager_.open_table(request.table);
+            record_scan scan = lease.records().scan();
+            while(std::optional<scan_item> item = scan.next())
+            {
+                row values = lease.codec().decode(item->bytes);
+                std::optional<index_key> key = extract_key_values(values,ordinals);
+                if(!key)
+                    throw db_error(error_code::not_null_violation,"NULL found in primary key column");
+                if(tree.contains(*key))
+                    throw db_error(error_code::duplicate_key,"duplicate key while adding primary key");
+                tree.insert(*key,item->id);
+            }
+            tree.check_tree();
+            tree.close();
+        }
+
+        if(manager_.open_tables_.find(request.table) != manager_.open_tables_.end())
+            manager_.close_table(request.table);
+
+        table.primary_key = std::move(pk_schema);
+        table.indexes.push_back(std::move(idx_schema));
+        manager_.store_.save_database(updated_database);
+    }
+    catch(...)
+    {
+        if(created_file)
+        {
+            try
+            {
+                manager_.fm_.remove_file(idx_path.string());
+            }
+            catch(...)
+            {
+                std::fprintf(stderr,"[WARN] Failed to remove unpublished PK index %llu.\n",
+                             static_cast<unsigned long long>(iid));
+            }
+        }
+        throw;
+    }
+
+    ctx.phase = statement_phase::metadata_published;
+    manager_.current_ = std::move(updated_database);
+    return cid;
+}
+
+void ddl_service::drop_primary_key(table_id table_id_val,std::optional<std::string> name,statement_context& ctx)
+{
+    ctx.set_state(statement_phase::preparing,0,std::nullopt,std::nullopt);
+    const database_catalog& database = manager_.require_database();
+    std::optional<std::size_t> position = manager_.find_table(table_id_val);
+    if(!position)
+        throw db_error(error_code::object_not_found,"table does not exist");
+
+    const table_schema& current_table = database.tables[*position];
+    if(!current_table.primary_key || (name && *name != current_table.primary_key->name))
+        throw db_error(error_code::primary_key_definition,"primary key does not exist");
+
+    for(const table_schema& other : database.tables)
+        for(const foreign_key_schema& fk : other.foreign_keys)
+            if(fk.parent_table == table_id_val)
+                throw db_error(error_code::dependency_exists,"primary key is referenced by a foreign key");
+
+    database_catalog updated_database = database;
+    table_schema& table = updated_database.tables[*position];
+    index_id pk_index_id = table.primary_key->index;
+    auto idx_it = std::find_if(table.indexes.begin(),table.indexes.end(),
+                               [&](const index_schema& idx){return idx.id == pk_index_id;});
+    if(idx_it == table.indexes.end())
+        throw db_error(error_code::invalid_format,"primary key references a missing index");
+
+    path directory = checked_path(manager_.store_.data_root(),
+                                  path("databases") / std::to_string(database.id));
+    std::string idx_file = checked_path(directory,idx_it->file_path).string();
+
+    if(manager_.open_tables_.find(table_id_val) != manager_.open_tables_.end())
+        manager_.close_table(table_id_val);
+
+    table.primary_key.reset();
+    table.indexes.erase(idx_it);
+    manager_.store_.save_database(updated_database);
+    ctx.phase = statement_phase::metadata_published;
+    manager_.current_ = std::move(updated_database);
+    manager_.fm_.remove_file(idx_file);
+}
+
+constraint_id ddl_service::add_foreign_key(const foreign_key_request& request,statement_context& ctx)
+{
+    ctx.set_state(statement_phase::preparing,0,std::nullopt,std::nullopt);
+    const database_catalog& database = manager_.require_database();
+    std::optional<std::size_t> child_pos = manager_.find_table(request.child_table);
+    std::optional<std::size_t> parent_pos = manager_.find_table(request.parent_table);
+    if(!child_pos || !parent_pos)
+        throw db_error(error_code::object_not_found,"foreign key table does not exist");
+
+    auto open_it = manager_.open_tables_.find(request.child_table);
+    if(open_it != manager_.open_tables_.end() && open_it->second->lease_count != 0)
+        throw db_error(error_code::resource_busy,"child table has active leases");
+
+    database_catalog updated_database = database;
+    table_schema& child_table = updated_database.tables[*child_pos];
+    const table_schema& parent_table = updated_database.tables[*parent_pos];
+
+    std::vector<std::size_t> child_ordinals = key_ordinals(child_table,request.child_columns);
+    std::vector<std::size_t> parent_ordinals = key_ordinals(parent_table,request.parent_columns);
+    if(!parent_table.primary_key ||
+       parent_table.primary_key->columns != request.parent_columns ||
+       request.child_columns.size() != request.parent_columns.size())
+        throw db_error(error_code::foreign_key_violation,"foreign key must reference parent primary key");
+
+    for(std::size_t i = 0;i < child_ordinals.size();++i)
+    {
+        const column_schema& ccol = child_table.columns[child_ordinals[i]];
+        const column_schema& pcol = parent_table.columns[parent_ordinals[i]];
+        if(ccol.type != pcol.type || ccol.max_length != pcol.max_length)
+            throw db_error(error_code::foreign_key_violation,"foreign key column types do not match");
+    }
+
+    row_codec idx_codec = make_index_codec(child_table,request.child_columns);
+    (void)bplus_tree::natural_capacity(idx_codec.record_size());
+
+    constraint_id cid = allocate_object_id(updated_database.next_object_id);
+    index_id iid = allocate_object_id(updated_database.next_object_id);
+    std::string fk_name = request.name.value_or("fk_" + std::to_string(cid));
+    check_definition_name(fk_name);
+    if(child_table.primary_key && child_table.primary_key->name == fk_name)
+        throw db_error(error_code::object_exists,"constraint name already exists");
+    for(const foreign_key_schema& fk : child_table.foreign_keys)
+        if(fk.name == fk_name)
+            throw db_error(error_code::object_exists,"constraint name already exists");
+
+    foreign_key_schema fk_schema;
+    fk_schema.id = cid;
+    fk_schema.name = fk_name;
+    fk_schema.child_columns = request.child_columns;
+    fk_schema.parent_table = request.parent_table;
+    fk_schema.parent_columns = request.parent_columns;
+    fk_schema.child_index = iid;
+
+    index_schema idx_schema = make_constraint_index(iid,request.child_columns,index_origin::foreign_key);
+    idx_schema.name = unique_internal_index_name(child_table,idx_schema.name,iid);
+    idx_schema.state = index_state::ready;
+
+    path directory = checked_path(manager_.store_.data_root(),
+                                  path("databases") / std::to_string(updated_database.id));
+    path idx_path = checked_path(directory,idx_schema.file_path);
+    std::filesystem::create_directories(idx_path.parent_path());
+
+    bool created_file = false;
+    try
+    {
+        bplus_tree::initialize(manager_.fm_,manager_.bpm_,idx_path,idx_codec);
+        created_file = true;
+
+        {
+            bplus_tree tree(manager_.fm_,manager_.bpm_,idx_path,idx_codec);
+            table_lease child_lease = manager_.open_table(request.child_table);
+            std::optional<table_lease> parent_lease_holder;
+            if(request.parent_table != request.child_table)
+                parent_lease_holder.emplace(manager_.open_table(request.parent_table));
+            const table_lease& parent_lease = parent_lease_holder ? *parent_lease_holder : child_lease;
+            const bplus_tree& parent_pk = parent_lease.index(parent_table.primary_key->index);
+
+            record_scan scan = child_lease.records().scan();
+            while(std::optional<scan_item> item = scan.next())
+            {
+                row values = child_lease.codec().decode(item->bytes);
+                std::optional<index_key> key = extract_key_values(values,child_ordinals);
+                if(!key)
+                    continue;
+                if(!parent_pk.contains(*key))
+                    throw db_error(error_code::foreign_key_violation,
+                                   "existing child row violates foreign key constraint");
+                tree.insert(*key,item->id);
+            }
+            tree.check_tree();
+            tree.close();
+        }
+
+        if(manager_.open_tables_.find(request.child_table) != manager_.open_tables_.end())
+            manager_.close_table(request.child_table);
+
+        child_table.foreign_keys.push_back(std::move(fk_schema));
+        child_table.indexes.push_back(std::move(idx_schema));
+        manager_.store_.save_database(updated_database);
+    }
+    catch(...)
+    {
+        if(created_file)
+        {
+            try
+            {
+                manager_.fm_.remove_file(idx_path.string());
+            }
+            catch(...)
+            {
+                std::fprintf(stderr,"[WARN] Failed to remove unpublished FK index %llu.\n",
+                             static_cast<unsigned long long>(iid));
+            }
+        }
+        throw;
+    }
+
+    ctx.phase = statement_phase::metadata_published;
+    manager_.current_ = std::move(updated_database);
+    return cid;
+}
+
+void ddl_service::drop_foreign_key(table_id table_id_val,constraint_id constraint_id_val,statement_context& ctx)
+{
+    ctx.set_state(statement_phase::preparing,0,std::nullopt,std::nullopt);
+    const database_catalog& database = manager_.require_database();
+    std::optional<std::size_t> position = manager_.find_table(table_id_val);
+    if(!position)
+        throw db_error(error_code::object_not_found,"table does not exist");
+
+    database_catalog updated_database = database;
+    table_schema& table = updated_database.tables[*position];
+    auto fk_it = std::find_if(table.foreign_keys.begin(),table.foreign_keys.end(),
+                              [&](const foreign_key_schema& fk){return fk.id == constraint_id_val;});
+    if(fk_it == table.foreign_keys.end())
+        throw db_error(error_code::object_not_found,"foreign key does not exist");
+
+    index_id fk_index_id = fk_it->child_index;
+    auto idx_it = std::find_if(table.indexes.begin(),table.indexes.end(),
+                               [&](const index_schema& idx){return idx.id == fk_index_id;});
+    if(idx_it == table.indexes.end())
+        throw db_error(error_code::invalid_format,"foreign key references a missing index");
+
+    path directory = checked_path(manager_.store_.data_root(),
+                                  path("databases") / std::to_string(database.id));
+    std::string idx_file = checked_path(directory,idx_it->file_path).string();
+
+    if(manager_.open_tables_.find(table_id_val) != manager_.open_tables_.end())
+        manager_.close_table(table_id_val);
+
+    table.foreign_keys.erase(fk_it);
+    table.indexes.erase(idx_it);
+    manager_.store_.save_database(updated_database);
+    ctx.phase = statement_phase::metadata_published;
+    manager_.current_ = std::move(updated_database);
+    manager_.fm_.remove_file(idx_file);
+}
+
+std::vector<index_info> ddl_service::list_indexes() const
+{
+    const database_catalog& database = manager_.require_database();
+    std::vector<index_info> result;
+    for(const table_schema& table : database.tables)
+        for(const index_schema& idx : table.indexes)
+            result.push_back({table.id,table.name,idx});
+    std::sort(result.begin(),result.end(),[](const index_info& left,const index_info& right)
+    {
+        if(left.table_name != right.table_name)
+            return left.table_name < right.table_name;
+        if(left.index.name != right.index.name)
+            return left.index.name < right.index.name;
+        return left.index.id < right.index.id;
+    });
+    return result;
+}
+
 }
