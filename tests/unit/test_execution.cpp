@@ -240,7 +240,8 @@ void statement_binding()
     fixture.bad("SELECT id FROM t WHERE id IN (SELECT id,tid FROM u);",error_code::invalid_argument);
     fixture.bad("SELECT id FROM t WHERE id = (SELECT name FROM q);",error_code::type_mismatch);
     fixture.bad("SELECT name,COUNT(*) FROM t;",error_code::invalid_argument);
-    fixture.bad("SELECT name,COUNT(*) FROM t GROUP BY id;",error_code::invalid_argument);
+    fixture.bad("SELECT name,COUNT(*) FROM t GROUP BY v;",error_code::invalid_argument);
+    CHECK(std::holds_alternative<bound_select>(fixture.bind("SELECT name,COUNT(*) FROM t GROUP BY id;")));
     fixture.bad("SELECT COUNT(*) FROM t ORDER BY id;",error_code::invalid_argument);
     fixture.bad("SELECT SUM(name) FROM t;",error_code::type_mismatch);
     fixture.bad("SELECT id FROM t LIMIT 18446744073709551616;",error_code::value_out_of_range);

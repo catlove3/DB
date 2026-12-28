@@ -161,7 +161,18 @@ struct mutation_result
 
 class mutation_service
 {
+private:
+    struct cache;
+    database_manager* catalog_ = nullptr;
+    std::unique_ptr<cache> cache_;
 public:
+    explicit mutation_service(database_manager* catalog = nullptr);
+    ~mutation_service() noexcept;
+    mutation_service(const mutation_service&) = delete;
+    mutation_service& operator=(const mutation_service&) = delete;
+    mutation_service(mutation_service&&) noexcept;
+    mutation_service& operator=(mutation_service&&) noexcept;
+
     // Borrow all arguments until return. Validate before physical changes;
     // increment ctx.completed_rows only after a complete row mutation.
     [[nodiscard]] mutation_result insert(table_lease& table, const row& values,

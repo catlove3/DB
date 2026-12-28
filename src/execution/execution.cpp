@@ -16,6 +16,7 @@
 #include <iomanip>
 #include <locale>
 #include <ostream>
+#include <set>
 #include <sstream>
 
 namespace db
@@ -541,6 +542,76 @@ void binding_visitor::validate_grouping(const bound_select& query,source_positio
         grouped = grouped || std::holds_alternative<bound_aggregate>(selector);
     if(!grouped)
         return;
+
+    // Collect local columns proven constant per group via GROUP BY, WHERE equalities,
+    // and functional dependencies from primary/non-null unique keys.
+    auto make_key = [](std::size_t source_index,std::size_t ordinal) -> std::pair<std::size_t,std::size_t>
+    {
+        return {source_index,ordinal};
+    };
+    std::set<std::pair<std::size_t,std::size_t>> constant_cols;
+    if(query.group_by && query.group_by->scope_depth == 0)
+        constant_cols.insert(make_key(query.group_by->source_index,query.group_by->ordinal));
+
+    bool changed = true;
+    while(changed)
+    {
+        changed = false;
+        for(const bound_predicate& pred : query.where)
+        {
+            const auto* cmp = std::get_if<bound_comparison>(&pred);
+            if(!cmp || cmp->operation != comparison_operator::equal)
+                continue;
+            if(cmp->left.scope_depth != 0)
+                continue;
+            auto lkey = make_key(cmp->left.source_index,cmp->left.ordinal);
+            if(const auto* rcol = std::get_if<bound_column>(&cmp->right))
+            {
+                if(rcol->scope_depth == 0)
+                {
+                    auto rkey = make_key(rcol->source_index,rcol->ordinal);
+                    if(constant_cols.count(lkey) && constant_cols.insert(rkey).second)
+                        changed = true;
+                    if(constant_cols.count(rkey) && constant_cols.insert(lkey).second)
+                        changed = true;
+                }
+                else if(constant_cols.insert(lkey).second)
+                {
+                    changed = true;
+                }
+            }
+            else if(const auto* rval = std::get_if<value>(&cmp->right))
+            {
+                if(!std::holds_alternative<std::monostate>(*rval) && constant_cols.insert(lkey).second)
+                    changed = true;
+            }
+        }
+
+        for(std::size_t src = 0;src < query.tables.size();++src)
+        {
+            const table_schema& tbl = query.tables[src].schema;
+            if(!tbl.primary_key)
+                continue;
+            bool pk_const = true;
+            for(column_id cid : tbl.primary_key->columns)
+            {
+                auto it = std::find_if(tbl.columns.begin(),tbl.columns.end(),
+                                       [&](const column_schema& c){return c.id == cid;});
+                if(it == tbl.columns.end() || !constant_cols.count(make_key(src,it->ordinal)))
+                {
+                    pk_const = false;
+                    break;
+                }
+            }
+            if(pk_const)
+            {
+                for(const column_schema& col : tbl.columns)
+                    if(constant_cols.insert(make_key(src,col.ordinal)).second)
+                        changed = true;
+            }
+        }
+    }
+
     std::vector<bound_column> columns;
     for(const bound_selector& selector : query.projection)
         if(const bound_column * column = std::get_if<bound_column>(&selector))
@@ -551,8 +622,7 @@ void binding_visitor::validate_grouping(const bound_select& query,source_positio
     {
         if(column.scope_depth > 0)
             continue;
-        if(!query.group_by || query.group_by->scope_depth != column.scope_depth ||
-           query.group_by->source_index != column.source_index || query.group_by->ordinal != column.ordinal)
+        if(!constant_cols.count(make_key(column.source_index,column.ordinal)))
             fail(error_code::invalid_argument,"ungrouped column in aggregate query",position);
     }
 }
@@ -610,13 +680,31 @@ void binding_visitor::visit(const select_statement& node)
         if(dynamic_cast<const wildcard_expression*>(selector.get()))
         {
             std::vector<bound_selector> expanded = expand_wildcard();
+            for(const bound_selector& s : expanded)
+                query.columns.push_back(describe_selector(s));
             query.projection.insert(query.projection.end(),expanded.begin(),expanded.end());
         }
         else
-            query.projection.push_back(bind_selector(*selector));
+        {
+            bound_selector bound = bind_selector(*selector);
+            result_column desc = describe_selector(bound);
+            if(const auto* agg = dynamic_cast<const aggregate_expression*>(selector.get()))
+            {
+                if(const auto* col = dynamic_cast<const column_expression*>(agg->argument.get()))
+                {
+                    if(col->column.table.has_value())
+                    {
+                        const std::size_t lparen = desc.label.find('(');
+                        if(lparen != std::string::npos)
+                            desc.label = desc.label.substr(0,lparen + 1) +
+                                col->column.table->text + "." + col->column.column.text + ")";
+                    }
+                }
+            }
+            query.columns.push_back(std::move(desc));
+            query.projection.push_back(std::move(bound));
+        }
     }
-    for(const bound_selector& selector : query.projection)
-        query.columns.push_back(describe_selector(selector));
     if(node.group_by)
         query.group_by = resolve_column(*node.group_by);
     if(node.order_by)
@@ -1125,7 +1213,7 @@ void binding_visitor::visit(const drop_index_statement& node)
     {
         if(index.name != node.name.text)
             continue;
-        if(index.origin != index_origin::explicit_index)
+        if(index.origin != index_origin::explicit_index && index.origin != index_origin::unique)
             fail(error_code::dependency_exists,"index is owned by a constraint",node.name.position);
         result_.emplace<bound_statement>(bound_drop_index{table,index.id});
         return;
@@ -1137,7 +1225,7 @@ void binding_visitor::visit(const drop_primary_key_statement& node)
 {
     bound_table table = resolve_table(node.table);
     if(!table.schema.primary_key || (node.name && node.name->text != table.schema.primary_key->name))
-        fail(error_code::object_not_found,"primary key does not exist",node.position);
+        fail(error_code::primary_key_definition,"primary key does not exist",node.position);
     for(const table_info& other : catalog_.list_tables())
         for(const foreign_key_schema& key : catalog_.describe_table(other.id).foreign_keys)
             if(key.parent_table == table.schema.id)
@@ -1886,6 +1974,175 @@ void projection_executor::do_close() noexcept
         S4: Implement validation, mutations and context transitions together.
 */
 
+namespace
+{
+
+std::vector<std::size_t> resolve_index_ordinals(const table_schema& schema,const std::vector<column_id>& ids)
+{
+    std::vector<std::size_t> ordinals;
+    ordinals.reserve(ids.size());
+    for(column_id cid : ids)
+    {
+        auto it = std::find_if(schema.columns.begin(),schema.columns.end(),
+                               [&](const column_schema& col){return col.id == cid;});
+        if(it == schema.columns.end())
+            throw db_error(error_code::invalid_format,"index column missing from table schema");
+        ordinals.push_back(it->ordinal);
+    }
+    return ordinals;
+}
+
+std::optional<index_key> extract_row_key(const row& values,const std::vector<std::size_t>& ordinals)
+{
+    index_key key;
+    key.reserve(ordinals.size());
+    for(std::size_t ord : ordinals)
+    {
+        if(ord >= values.size())
+            throw db_error(error_code::internal_error,"key column ordinal out of range");
+        if(std::holds_alternative<std::monostate>(values[ord]))
+            return std::nullopt;
+        key.push_back(values[ord]);
+    }
+    return key;
+}
+
+} // namespace
+
+struct mutation_service::cache
+{
+    struct index_entry_meta
+    {
+        index_id id = invalid_index_id;
+        index_origin origin = index_origin::explicit_index;
+        std::vector<std::size_t> ordinals;
+    };
+
+    struct outgoing_fk_meta
+    {
+        std::vector<std::size_t> child_ordinals;
+        table_id parent_table = invalid_table_id;
+        index_id parent_pk_index = invalid_index_id;
+        bool is_self = false;
+        std::optional<table_lease> parent_lease;
+    };
+
+    struct incoming_fk_meta
+    {
+        table_id child_table = invalid_table_id;
+        index_id child_fk_index = invalid_index_id;
+        bool is_self = false;
+        std::optional<table_lease> child_lease;
+    };
+
+    struct table_meta
+    {
+        std::vector<index_entry_meta> indexes;
+        std::optional<std::size_t> pk_index_pos;
+        std::vector<outgoing_fk_meta> outgoing_fks;
+        bool incoming_loaded = false;
+        std::vector<incoming_fk_meta> incoming_fks;
+    };
+
+    std::unordered_map<table_id,table_meta> tables;
+
+    table_meta& get_table(table_lease& table,database_manager* catalog)
+    {
+        const table_schema& schema = table.schema();
+        auto found = tables.find(schema.id);
+        if(found != tables.end())
+            return found->second;
+
+        table_meta meta;
+        meta.indexes.reserve(schema.indexes.size());
+        for(const index_schema& idx : schema.indexes)
+        {
+            if(idx.state != index_state::ready)
+                continue;
+            std::size_t pos = meta.indexes.size();
+            meta.indexes.push_back({idx.id,idx.origin,resolve_index_ordinals(schema,idx.columns)});
+            if(schema.primary_key && schema.primary_key->index == idx.id)
+                meta.pk_index_pos = pos;
+        }
+        if(schema.primary_key && !meta.pk_index_pos.has_value())
+            throw db_error(error_code::invalid_format,"primary key index is missing or not ready");
+
+        meta.outgoing_fks.reserve(schema.foreign_keys.size());
+        for(const foreign_key_schema& fk : schema.foreign_keys)
+        {
+            outgoing_fk_meta out;
+            out.child_ordinals = resolve_index_ordinals(schema,fk.child_columns);
+            out.parent_table = fk.parent_table;
+            out.is_self = (fk.parent_table == schema.id);
+            if(out.is_self)
+            {
+                if(!schema.primary_key)
+                    throw db_error(error_code::invalid_format,"self-referencing foreign key missing primary key");
+                out.parent_pk_index = schema.primary_key->index;
+            }
+            else
+            {
+                if(!catalog)
+                    throw db_error(error_code::internal_error,"catalog required to check foreign key");
+                out.parent_lease.emplace(catalog->open_table(fk.parent_table));
+                const table_schema& parent_schema = out.parent_lease->schema();
+                if(!parent_schema.primary_key)
+                    throw db_error(error_code::invalid_format,"foreign key parent missing primary key");
+                out.parent_pk_index = parent_schema.primary_key->index;
+            }
+            meta.outgoing_fks.push_back(std::move(out));
+        }
+
+        return tables.emplace(schema.id,std::move(meta)).first->second;
+    }
+
+    void ensure_incoming_fks(table_lease& table,table_meta& meta,database_manager* catalog)
+    {
+        if(meta.incoming_loaded)
+            return;
+        const table_schema& schema = table.schema();
+        if(!schema.primary_key)
+        {
+            meta.incoming_loaded = true;
+            return;
+        }
+        if(!catalog)
+        {
+            // Check self-references even without catalog.
+            for(const foreign_key_schema& fk : schema.foreign_keys)
+            {
+                if(fk.parent_table == schema.id)
+                    meta.incoming_fks.push_back({schema.id,fk.child_index,true,std::nullopt});
+            }
+            meta.incoming_loaded = true;
+            return;
+        }
+
+        for(const table_info& info : catalog->list_tables())
+        {
+            table_schema other = (info.id == schema.id) ? schema : catalog->describe_table(info.id);
+            for(const foreign_key_schema& fk : other.foreign_keys)
+            {
+                if(fk.parent_table != schema.id)
+                    continue;
+                incoming_fk_meta inc;
+                inc.child_table = other.id;
+                inc.child_fk_index = fk.child_index;
+                inc.is_self = (other.id == schema.id);
+                if(!inc.is_self)
+                    inc.child_lease.emplace(catalog->open_table(other.id));
+                meta.incoming_fks.push_back(std::move(inc));
+            }
+        }
+        meta.incoming_loaded = true;
+    }
+};
+
+mutation_service::mutation_service(database_manager* catalog) : catalog_(catalog) {}
+mutation_service::~mutation_service() noexcept = default;
+mutation_service::mutation_service(mutation_service&&) noexcept = default;
+mutation_service& mutation_service::operator=(mutation_service&&) noexcept = default;
+
 mutation_result mutation_service::insert(table_lease& table, const row& values, statement_context& ctx)
 {
     ctx.phase = statement_phase::preparing;
@@ -1898,8 +2155,65 @@ mutation_result mutation_service::insert(table_lease& table, const row& values, 
             "completed row count exhausted"
         );
 
+    const table_schema& schema = table.schema();
+    std::vector<std::pair<index_id,index_key>> index_inserts;
+    if(!schema.indexes.empty() || schema.primary_key || !schema.foreign_keys.empty())
+    {
+        if(!cache_)
+            cache_ = std::make_unique<cache>();
+        cache::table_meta& meta = cache_->get_table(table,catalog_);
+
+        std::optional<index_key> new_pk_key;
+        if(meta.pk_index_pos.has_value())
+        {
+            const auto& pk_meta = meta.indexes[*meta.pk_index_pos];
+            new_pk_key = extract_row_key(values,pk_meta.ordinals);
+            if(!new_pk_key)
+                throw db_error(error_code::not_null_violation,"primary key column cannot be NULL");
+            if(table.index(pk_meta.id).contains(*new_pk_key))
+                throw db_error(error_code::duplicate_key,"duplicate primary key");
+        }
+
+        for(const auto& idx_meta : meta.indexes)
+        {
+            if(idx_meta.origin != index_origin::unique)
+                continue;
+            std::optional<index_key> key = extract_row_key(values,idx_meta.ordinals);
+            if(key && table.index(idx_meta.id).contains(*key))
+                throw db_error(error_code::duplicate_key,"duplicate unique key");
+        }
+
+        for(const auto& fk : meta.outgoing_fks)
+        {
+            std::optional<index_key> key = extract_row_key(values,fk.child_ordinals);
+            if(!key)
+                continue;
+            bool ok = false;
+            if(fk.is_self)
+            {
+                ok = (new_pk_key && *new_pk_key == *key) || table.index(fk.parent_pk_index).contains(*key);
+            }
+            else
+            {
+                ok = fk.parent_lease->index(fk.parent_pk_index).contains(*key);
+            }
+            if(!ok)
+                throw db_error(error_code::foreign_key_violation,"foreign key parent row does not exist");
+        }
+
+        index_inserts.reserve(meta.indexes.size());
+        for(const auto& idx_meta : meta.indexes)
+        {
+            std::optional<index_key> key = extract_row_key(values,idx_meta.ordinals);
+            if(key)
+                index_inserts.emplace_back(idx_meta.id,std::move(*key));
+        }
+    }
+
     ctx.phase = statement_phase::applying_row;
     rid id_ = records_.insert(bytes_);
+    for(const auto& entry : index_inserts)
+        table.index(entry.first).insert(entry.second,id_);
     ctx.completed_rows += 1;
     ctx.phase = statement_phase::between_rows;
     return {id_,true};
@@ -1924,8 +2238,122 @@ mutation_result mutation_service::update(table_lease& table, rid id, const row& 
             "completed row count exhausted"
         );
 
+    const table_schema& schema = table.schema();
+    struct index_diff
+    {
+        index_id id = invalid_index_id;
+        std::optional<index_key> old_key;
+        std::optional<index_key> new_key;
+    };
+    std::vector<index_diff> diffs;
+
+    if(!schema.indexes.empty() || schema.primary_key || !schema.foreign_keys.empty())
+    {
+        if(!cache_)
+            cache_ = std::make_unique<cache>();
+        cache::table_meta& meta = cache_->get_table(table,catalog_);
+
+        std::optional<index_key> old_pk_key;
+        std::optional<index_key> new_pk_key;
+        if(meta.pk_index_pos.has_value())
+        {
+            const auto& pk_meta = meta.indexes[*meta.pk_index_pos];
+            old_pk_key = extract_row_key(old_,pk_meta.ordinals);
+            new_pk_key = extract_row_key(replacement,pk_meta.ordinals);
+            if(!new_pk_key)
+                throw db_error(error_code::not_null_violation,"primary key column cannot be NULL");
+            if(old_pk_key != new_pk_key)
+            {
+                std::vector<rid> hits = table.index(pk_meta.id).find(*new_pk_key);
+                for(const rid& hit : hits)
+                    if(!(hit == id))
+                        throw db_error(error_code::duplicate_key,"duplicate primary key");
+
+                if(old_pk_key)
+                {
+                    cache_->ensure_incoming_fks(table,meta,catalog_);
+                    for(const auto& inc : meta.incoming_fks)
+                    {
+                        const bplus_tree& child_tree = inc.is_self
+                            ? table.index(inc.child_fk_index)
+                            : inc.child_lease->index(inc.child_fk_index);
+                        std::vector<rid> refs = child_tree.find(*old_pk_key);
+                        for(const rid& ref_id : refs)
+                        {
+                            if(inc.is_self && ref_id == id)
+                                continue;
+                            throw db_error(error_code::foreign_key_violation,
+                                           "cannot update primary key referenced by foreign key");
+                        }
+                    }
+                }
+            }
+        }
+
+        for(const auto& idx_meta : meta.indexes)
+        {
+            if(idx_meta.origin != index_origin::unique)
+                continue;
+            std::optional<index_key> old_uk = extract_row_key(old_,idx_meta.ordinals);
+            std::optional<index_key> new_uk = extract_row_key(replacement,idx_meta.ordinals);
+            if(new_uk && new_uk != old_uk)
+            {
+                std::vector<rid> hits = table.index(idx_meta.id).find(*new_uk);
+                for(const rid& hit : hits)
+                    if(!(hit == id))
+                        throw db_error(error_code::duplicate_key,"duplicate unique key");
+            }
+        }
+
+        for(const auto& fk : meta.outgoing_fks)
+        {
+            std::optional<index_key> new_fk = extract_row_key(replacement,fk.child_ordinals);
+            if(!new_fk)
+                continue;
+            bool ok = false;
+            if(fk.is_self)
+            {
+                if(new_pk_key && *new_pk_key == *new_fk)
+                    ok = true;
+                else
+                {
+                    std::vector<rid> hits = table.index(fk.parent_pk_index).find(*new_fk);
+                    for(const rid& hit : hits)
+                        if(!(hit == id))
+                        {
+                            ok = true;
+                            break;
+                        }
+                }
+            }
+            else
+            {
+                ok = fk.parent_lease->index(fk.parent_pk_index).contains(*new_fk);
+            }
+            if(!ok)
+                throw db_error(error_code::foreign_key_violation,"foreign key parent row does not exist");
+        }
+
+        diffs.reserve(meta.indexes.size());
+        for(const auto& idx_meta : meta.indexes)
+        {
+            std::optional<index_key> old_k = extract_row_key(old_,idx_meta.ordinals);
+            std::optional<index_key> new_k = extract_row_key(replacement,idx_meta.ordinals);
+            if(old_k != new_k)
+                diffs.push_back({idx_meta.id,std::move(old_k),std::move(new_k)});
+        }
+    }
+
     ctx.phase = statement_phase::applying_row;
     records_.update(id,bytes_);
+    for(const auto& diff : diffs)
+    {
+        bplus_tree& tree = table.index(diff.id);
+        if(diff.old_key && !tree.erase(*diff.old_key,id))
+            throw db_error(error_code::internal_error,"missing index entry during update");
+        if(diff.new_key)
+            tree.insert(*diff.new_key,id);
+    }
     ctx.completed_rows += 1;
     ctx.phase = statement_phase::between_rows;
     return {id,true};
@@ -1937,14 +2365,60 @@ mutation_result mutation_service::erase(table_lease& table, rid id, statement_co
     ctx.phase = statement_phase::preparing;
     record_file & records_ = table.records();
     const row_codec & codec_ = table.codec();
-    (void)codec_.decode(records_.get(id));
+    row old_ = codec_.decode(records_.get(id));
     if(ctx.completed_rows == std::numeric_limits<std::uint64_t>::max())
         throw db_error(
             error_code::resource_limit,
             "completed row count exhausted"
         );
 
+    const table_schema& schema = table.schema();
+    std::vector<std::pair<index_id,index_key>> index_erases;
+    if(!schema.indexes.empty() || schema.primary_key || !schema.foreign_keys.empty())
+    {
+        if(!cache_)
+            cache_ = std::make_unique<cache>();
+        cache::table_meta& meta = cache_->get_table(table,catalog_);
+
+        if(meta.pk_index_pos.has_value())
+        {
+            const auto& pk_meta = meta.indexes[*meta.pk_index_pos];
+            std::optional<index_key> old_pk_key = extract_row_key(old_,pk_meta.ordinals);
+            if(old_pk_key)
+            {
+                cache_->ensure_incoming_fks(table,meta,catalog_);
+                for(const auto& inc : meta.incoming_fks)
+                {
+                    const bplus_tree& child_tree = inc.is_self
+                        ? table.index(inc.child_fk_index)
+                        : inc.child_lease->index(inc.child_fk_index);
+                    std::vector<rid> refs = child_tree.find(*old_pk_key);
+                    for(const rid& ref_id : refs)
+                    {
+                        if(inc.is_self && ref_id == id)
+                            continue;
+                        throw db_error(error_code::foreign_key_violation,
+                                       "cannot delete row referenced by foreign key");
+                    }
+                }
+            }
+        }
+
+        index_erases.reserve(meta.indexes.size());
+        for(const auto& idx_meta : meta.indexes)
+        {
+            std::optional<index_key> key = extract_row_key(old_,idx_meta.ordinals);
+            if(key)
+                index_erases.emplace_back(idx_meta.id,std::move(*key));
+        }
+    }
+
     ctx.phase = statement_phase::applying_row;
+    for(const auto& entry : index_erases)
+    {
+        if(!table.index(entry.first).erase(entry.second,id))
+            throw db_error(error_code::internal_error,"missing index entry during erase");
+    }
     records_.erase(id);
     ctx.completed_rows += 1;
     ctx.phase = statement_phase::between_rows;
@@ -2613,12 +3087,6 @@ rid_spool collect_targets(table_lease& table,const bound_filter& predicates,
     return targets;
 }
 
-void require_writable_table(const bound_table& table)
-{
-    if(table.schema.primary_key || !table.schema.foreign_keys.empty() || !table.schema.indexes.empty())
-        throw db_error(error_code::feature_unsupported,"constraint and index maintenance are not implemented");
-}
-
 class execution_dispatch
 {
 private:
@@ -2721,19 +3189,17 @@ public:
     }
     statement_result operator()(const bound_insert& statement)
     {
-        require_writable_table(statement.table);
         table_lease table = catalog_.open_table(statement.table.schema.id);
-        mutation_service mutations;
+        mutation_service mutations(&catalog_);
         for(const row& values : statement.rows)
             (void)mutations.insert(table,values,context_);
         return affected_rows_result{context_.completed_rows};
     }
     statement_result operator()(const bound_update& statement)
     {
-        require_writable_table(statement.table);
         table_lease table = catalog_.open_table(statement.table.schema.id);
         rid_spool targets = collect_targets(table,statement.where,catalog_,options_.rid_buffer);
-        mutation_service mutations;
+        mutation_service mutations(&catalog_);
         while(std::optional<rid> id = targets.next())
         {
             context_.phase = statement_phase::preparing;
@@ -2747,14 +3213,84 @@ public:
     }
     statement_result operator()(const bound_delete& statement)
     {
-        require_writable_table(statement.table);
         table_lease table = catalog_.open_table(statement.table.schema.id);
         rid_spool targets = collect_targets(table,statement.where,catalog_,options_.rid_buffer);
-        mutation_service mutations;
+        mutation_service mutations(&catalog_);
         while(std::optional<rid> id = targets.next())
             (void)mutations.erase(table,*id,context_);
         targets.finalize();
         return affected_rows_result{context_.completed_rows};
+    }
+    statement_result operator()(const bound_add_index& statement)
+    {
+        std::vector<column_id> col_ids;
+        col_ids.reserve(statement.definition.columns.size());
+        for(std::size_t ord : statement.definition.columns)
+            col_ids.push_back(statement.table.schema.columns[ord].id);
+        ddl_service ddl(catalog_);
+        (void)ddl.create_index({statement.table.schema.id,std::move(col_ids),
+                                statement.definition.name,false},context_);
+        return command_result{};
+    }
+    statement_result operator()(const bound_add_unique& statement)
+    {
+        std::vector<column_id> col_ids;
+        col_ids.reserve(statement.definition.columns.size());
+        for(std::size_t ord : statement.definition.columns)
+            col_ids.push_back(statement.table.schema.columns[ord].id);
+        ddl_service ddl(catalog_);
+        (void)ddl.create_index({statement.table.schema.id,std::move(col_ids),
+                                statement.definition.name,true},context_);
+        return command_result{};
+    }
+    statement_result operator()(const bound_drop_index& statement)
+    {
+        ddl_service ddl(catalog_);
+        ddl.drop_index(statement.table.schema.id,statement.id,context_);
+        return command_result{};
+    }
+    statement_result operator()(const bound_add_primary_key& statement)
+    {
+        std::vector<column_id> col_ids;
+        col_ids.reserve(statement.definition.columns.size());
+        for(std::size_t ord : statement.definition.columns)
+            col_ids.push_back(statement.table.schema.columns[ord].id);
+        ddl_service ddl(catalog_);
+        (void)ddl.add_primary_key({statement.table.schema.id,std::move(col_ids),
+                                   statement.definition.name},context_);
+        return command_result{};
+    }
+    statement_result operator()(const bound_drop_primary_key& statement)
+    {
+        ddl_service ddl(catalog_);
+        ddl.drop_primary_key(statement.table.schema.id,std::nullopt,context_);
+        return command_result{};
+    }
+    statement_result operator()(const bound_add_foreign_key& statement)
+    {
+        const table_schema& child_schema = statement.table.schema;
+        const table_schema& parent_schema = statement.definition.references_self
+            ? child_schema
+            : statement.definition.parent_table->schema;
+        std::vector<column_id> child_ids;
+        child_ids.reserve(statement.definition.child_columns.size());
+        for(std::size_t ord : statement.definition.child_columns)
+            child_ids.push_back(child_schema.columns[ord].id);
+        std::vector<column_id> parent_ids;
+        parent_ids.reserve(statement.definition.parent_columns.size());
+        for(std::size_t ord : statement.definition.parent_columns)
+            parent_ids.push_back(parent_schema.columns[ord].id);
+        ddl_service ddl(catalog_);
+        (void)ddl.add_foreign_key({child_schema.id,std::move(child_ids),
+                                   parent_schema.id,std::move(parent_ids),
+                                   statement.definition.name},context_);
+        return command_result{};
+    }
+    statement_result operator()(const bound_drop_foreign_key& statement)
+    {
+        ddl_service ddl(catalog_);
+        ddl.drop_foreign_key(statement.table.schema.id,statement.id,context_);
+        return command_result{};
     }
     template<class Statement>
     statement_result operator()(const Statement&)
