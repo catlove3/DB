@@ -2,6 +2,7 @@
 
 #include <db/execution/bound.h>
 #include <db/common/error.h>
+#include <db/planner/planner.h>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -312,7 +313,42 @@ struct engine_options
     std::size_t buffer_frames = 64;
     spool_options result_buffer;
     spool_options rid_buffer;
+    optimizer_options optimization = [] {
+        optimizer_options opts;
+        opts.enable_predicate_pushdown = true;
+        opts.enable_column_pruning = true;
+        opts.enable_index_scan = true;
+        opts.enable_index_join = true;
+        opts.enable_join_reordering = true;
+        return opts;
+    }();
+    planner_options planning;
 };
+
+// Build an executable row-stream pipeline from a validated physical computation graph.
+// The returned executor borrows plan and catalog; both must outlive the executor.
+[[nodiscard]] std::unique_ptr<executor> make_graph_executor(
+    const physical_plan& plan,
+    database_manager& catalog,
+    std::size_t operator_memory_bytes = 8 * 1024 * 1024,
+    std::filesystem::path temp_directory = {});
+
+// Evaluate an index_access specification against constant/parameter/row bindings
+// into a concrete bplus_tree index_range. Returns nullopt on empty contradiction or NULL bound.
+[[nodiscard]] std::optional<index_range> evaluate_index_access_range(
+    const query_graph& graph,
+    const index_access& access,
+    const std::vector<value>& parameters,
+    const std::unordered_map<std::size_t, const row*>& row_bindings);
+
+// Collect target RIDs for UPDATE/DELETE using the planner/optimizer (using safe
+// index scans when available, falling back to full record_scan) and return a sealed rid_spool.
+[[nodiscard]] rid_spool collect_targets_with_plan(
+    table_lease& table,
+    const bound_table& bound_tbl,
+    bound_filter where,
+    database_manager& catalog,
+    const engine_options& options);
 
 class engine
 {

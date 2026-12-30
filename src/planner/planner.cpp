@@ -2,6 +2,7 @@
 #include <db/common/error.h>
 #include <algorithm>
 #include <cmath>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1181,13 +1182,81 @@ query_id plan_builder::build_query(bound_select query, std::vector<bound_column>
     query_frame frame;
     frame.id = qid;
 
-    build_from(frame, query.tables);
-    build_where(frame, query.where);
+    // Precompute local columns proven constant per group before build_from/build_where move inputs.
+    auto make_fd_key = [](std::size_t source_index, std::size_t ordinal) -> std::pair<std::size_t, std::size_t>
+    {
+        return {source_index, ordinal};
+    };
+    std::set<std::pair<std::size_t, std::size_t>> constant_cols;
+    if(query.group_by.has_value() && query.group_by->scope_depth == 0)
+        constant_cols.insert(make_fd_key(query.group_by->source_index, query.group_by->ordinal));
 
     bool grouped = query.group_by.has_value();
     for(const bound_selector & selector : query.projection)
         if(std::holds_alternative<bound_aggregate>(selector))
             grouped = true;
+
+    if(grouped)
+    {
+        bool fd_changed = true;
+        while(fd_changed)
+        {
+            fd_changed = false;
+            for(const bound_predicate& pred : query.where)
+            {
+                const auto* cmp = std::get_if<bound_comparison>(&pred);
+                if(!cmp || cmp->operation != comparison_operator::equal || cmp->left.scope_depth != 0)
+                    continue;
+                const auto lkey = make_fd_key(cmp->left.source_index, cmp->left.ordinal);
+                if(const auto* rcol = std::get_if<bound_column>(&cmp->right))
+                {
+                    if(rcol->scope_depth == 0)
+                    {
+                        const auto rkey = make_fd_key(rcol->source_index, rcol->ordinal);
+                        if(constant_cols.count(lkey) && constant_cols.insert(rkey).second)
+                            fd_changed = true;
+                        if(constant_cols.count(rkey) && constant_cols.insert(lkey).second)
+                            fd_changed = true;
+                    }
+                    else if(constant_cols.insert(lkey).second)
+                    {
+                        fd_changed = true;
+                    }
+                }
+                else if(const auto* rval = std::get_if<value>(&cmp->right))
+                {
+                    if(!std::holds_alternative<std::monostate>(*rval) && constant_cols.insert(lkey).second)
+                        fd_changed = true;
+                }
+            }
+            for(std::size_t src = 0; src < query.tables.size(); ++src)
+            {
+                const table_schema& tbl = query.tables[src].schema;
+                if(!tbl.primary_key)
+                    continue;
+                bool pk_const = true;
+                for(column_id cid : tbl.primary_key->columns)
+                {
+                    auto it = std::find_if(tbl.columns.begin(), tbl.columns.end(),
+                                           [&](const column_schema& c) { return c.id == cid; });
+                    if(it == tbl.columns.end() || !constant_cols.count(make_fd_key(src, it->ordinal)))
+                    {
+                        pk_const = false;
+                        break;
+                    }
+                }
+                if(pk_const)
+                {
+                    for(const column_schema& c : tbl.columns)
+                        if(constant_cols.insert(make_fd_key(src, c.ordinal)).second)
+                            fd_changed = true;
+                }
+            }
+        }
+    }
+
+    build_from(frame, query.tables);
+    build_where(frame, query.where);
 
     std::vector<std::size_t> aggregate_slots(query.projection.size(), invalid_graph_id);
     if(grouped)
@@ -1251,11 +1320,44 @@ query_id plan_builder::build_query(bound_select query, std::vector<bound_column>
             agg_terms.push_back(term);
         }
 
+        std::vector<node_id> dep_cols;
+        auto add_dependent_col = [&](const bound_column& col)
+        {
+            if(col.scope_depth != 0)
+                return;
+            if(!constant_cols.count(make_fd_key(col.source_index, col.ordinal)))
+                return;
+            for(const column_slot& existing : next_layout)
+                if(existing.source_index == col.source_index &&
+                   existing.table == col.table &&
+                   existing.ordinal == col.ordinal)
+                    return;
+            const node_id col_id = resolve_column(frame, col);
+            const graph_node& cnode = plan.queries[frame.id.value].at(col_id);
+            const scalar_output& cout = cnode.output->get<scalar_output>();
+            std::string label;
+            if(const auto* cn = cnode.get_if<column_node>())
+                label = current_schema(frame)[cn->ordinal].label;
+            const std::size_t slot = agg_schema.size();
+            agg_schema.push_back({std::move(label), cout.type, cout.nullable});
+            charge(sizeof(node_id));
+            dep_cols.push_back(col_id);
+            charge(sizeof(column_slot));
+            next_layout.push_back({col.source_index, col.table, col.ordinal, slot});
+        };
+
+        for(const bound_selector& selector : query.projection)
+            if(const auto* col = std::get_if<bound_column>(&selector))
+                add_dependent_col(*col);
+        if(query.order_by.has_value())
+            add_dependent_col(query.order_by->column);
+
         const node_id input_rel = frame.cur_rel;
         auto [agg_id, agg] = add_node<aggregate_node>(frame.id, make_rows_output(agg_schema));
         agg.input = input_rel;
         agg.group_key = group_key_id;
         agg.aggregates = std::move(agg_terms);
+        agg.dependent_columns = std::move(dep_cols);
 
         frame.cur_rel = agg_id;
         frame.layout = std::move(next_layout);

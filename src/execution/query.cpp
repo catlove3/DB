@@ -1,0 +1,629 @@
+#include <db/execution/execution.h>
+#include <db/common/error.h>
+#include <db/index/index.h>
+#include <db/planner/planner.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace db
+{
+
+namespace
+{
+
+// ---------- Value comparison, hashing, and LIKE matching ----------
+
+double canonical_double(double v) noexcept
+{
+    return v == 0.0 ? 0.0 : v;
+}
+
+struct canonical_value_hash
+{
+    std::size_t operator()(const value& v) const noexcept
+    {
+        std::size_t h = std::hash<std::size_t>{}(v.index());
+        if (const auto* i = std::get_if<std::int32_t>(&v))
+            return h ^ (std::hash<std::int32_t>{}(*i) + 0x9e3779b9u + (h << 6) + (h >> 2));
+        if (const auto* d = std::get_if<double>(&v))
+            return h ^ (std::hash<double>{}(canonical_double(*d)) + 0x9e3779b9u + (h << 6) + (h >> 2));
+        if (const auto* s = std::get_if<std::string>(&v))
+            return h ^ (std::hash<std::string>{}(*s) + 0x9e3779b9u + (h << 6) + (h >> 2));
+        if (const auto* dt = std::get_if<date_value>(&v))
+            return h ^ (std::hash<std::int32_t>{}(dt->encoded) + 0x9e3779b9u + (h << 6) + (h >> 2));
+        return h;
+    }
+};
+
+struct canonical_value_equal
+{
+    bool operator()(const value& a, const value& b) const noexcept
+    {
+        if (a.index() != b.index())
+            return false;
+        if (const auto* da = std::get_if<double>(&a))
+            return canonical_double(*da) == canonical_double(std::get<double>(b));
+        return a == b;
+    }
+};
+
+void check_value_matches_type(const value& input, data_type type)
+{
+    if (std::holds_alternative<std::monostate>(input))
+        return;
+    bool matches = (type == data_type::INT && std::holds_alternative<std::int32_t>(input)) ||
+                   (type == data_type::FLOAT && std::holds_alternative<double>(input)) ||
+                   (type == data_type::VARCHAR && std::holds_alternative<std::string>(input)) ||
+                   (type == data_type::DATE && std::holds_alternative<date_value>(input));
+    if (!matches)
+        throw db_error(error_code::type_mismatch, "value type does not match expression descriptor");
+    if (const auto* d = std::get_if<double>(&input))
+        if (!std::isfinite(*d))
+            throw db_error(error_code::value_out_of_range, "non-finite floating value");
+    if (const auto* dt = std::get_if<date_value>(&input))
+        if (!is_valid_date(*dt))
+            throw db_error(error_code::value_out_of_range, "invalid date value");
+}
+
+int compare_non_null_values(const value& left, const value& right)
+{
+    if (left.index() != right.index())
+        throw db_error(error_code::type_mismatch, "incompatible values in comparison");
+    if (const auto* a = std::get_if<std::int32_t>(&left))
+    {
+        const auto b = std::get<std::int32_t>(right);
+        return *a < b ? -1 : (*a > b ? 1 : 0);
+    }
+    if (const auto* a = std::get_if<double>(&left))
+    {
+        const double ca = canonical_double(*a);
+        const double cb = canonical_double(std::get<double>(right));
+        return ca < cb ? -1 : (ca > cb ? 1 : 0);
+    }
+    if (const auto* a = std::get_if<std::string>(&left))
+    {
+        const auto& b = std::get<std::string>(right);
+        return *a < b ? -1 : (*a > b ? 1 : 0);
+    }
+    if (const auto* a = std::get_if<date_value>(&left))
+    {
+        const auto b = std::get<date_value>(right);
+        return a->encoded < b.encoded ? -1 : (a->encoded > b.encoded ? 1 : 0);
+    }
+    throw db_error(error_code::internal_error, "invalid value alternative");
+}
+
+truth_value compare_sql_values(const value& left, const value& right, comparison_operator op)
+{
+    if (std::holds_alternative<std::monostate>(left) || std::holds_alternative<std::monostate>(right))
+        return truth_value::unknown;
+    const int cmp = compare_non_null_values(left, right);
+    bool res = false;
+    switch (op)
+    {
+        case comparison_operator::equal: res = (cmp == 0); break;
+        case comparison_operator::not_equal: res = (cmp != 0); break;
+        case comparison_operator::less: res = (cmp < 0); break;
+        case comparison_operator::less_equal: res = (cmp <= 0); break;
+        case comparison_operator::greater: res = (cmp > 0); break;
+        case comparison_operator::greater_equal: res = (cmp >= 0); break;
+    }
+    return res ? truth_value::true_value : truth_value::false_value;
+}
+
+// SQL sort ordering: ASC places NULL first; DESC places NULL last.
+bool sort_key_less(const value& a, const value& b, sort_direction dir)
+{
+    const bool a_null = std::holds_alternative<std::monostate>(a);
+    const bool b_null = std::holds_alternative<std::monostate>(b);
+    if (a_null && b_null)
+        return false;
+    if (a_null)
+        return dir == sort_direction::ascending;
+    if (b_null)
+        return dir == sort_direction::descending;
+    const int cmp = compare_non_null_values(a, b);
+    return dir == sort_direction::ascending ? (cmp < 0) : (cmp > 0);
+}
+
+std::size_t next_utf8_char(const std::string& text, std::size_t pos) noexcept
+{
+    const auto lead = static_cast<unsigned char>(text[pos]);
+    std::size_t width = 1;
+    if ((lead & 0xe0u) == 0xc0u) width = 2;
+    else if ((lead & 0xf0u) == 0xe0u) width = 3;
+    else if ((lead & 0xf8u) == 0xf0u) width = 4;
+    if (width == 1 || pos + width > text.size())
+        return pos + 1;
+    for (std::size_t i = 1; i < width; ++i)
+    {
+        if ((static_cast<unsigned char>(text[pos + i]) & 0xc0u) != 0x80u)
+            return pos + 1;
+    }
+    return pos + width;
+}
+
+bool sql_like_match(const std::string& text, const std::string& pattern) noexcept
+{
+    std::size_t ti = 0;
+    std::size_t pi = 0;
+    std::size_t star_p = std::string::npos;
+    std::size_t star_t = 0;
+    while (ti < text.size())
+    {
+        if (pi < pattern.size() && pattern[pi] == '%')
+        {
+            star_p = pi++;
+            star_t = ti;
+        }
+        else if (pi < pattern.size() && pattern[pi] == '_')
+        {
+            ti = next_utf8_char(text, ti);
+            ++pi;
+        }
+        else if (pi < pattern.size() && pattern[pi] == text[ti])
+        {
+            ++ti;
+            ++pi;
+        }
+        else if (star_p != std::string::npos)
+        {
+            star_t = next_utf8_char(text, star_t);
+            ti = star_t;
+            pi = star_p + 1;
+        }
+        else
+        {
+            return false;
+        }
+    }
+    while (pi < pattern.size() && pattern[pi] == '%')
+        ++pi;
+    return pi == pattern.size();
+}
+
+std::size_t estimate_value_bytes(const value& v) noexcept
+{
+    if (const auto* s = std::get_if<std::string>(&v))
+        return sizeof(value) + s->capacity() + 1;
+    return sizeof(value);
+}
+
+std::size_t estimate_row_bytes(const row& r) noexcept
+{
+    std::size_t total = sizeof(row) + r.capacity() * sizeof(value);
+    for (const value& v : r)
+        if (const auto* s = std::get_if<std::string>(&v))
+            total += s->capacity() + 1;
+    return total;
+}
+
+// ---------- Binary serialization for external sort spill runs ----------
+
+void write_exact(std::ostream& out, const void* data, std::size_t size, const std::filesystem::path& path)
+{
+    if (size == 0)
+        return;
+    out.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
+    if (!out)
+    {
+        error_context ctx;
+        ctx.operation = "sort.spill.write";
+        ctx.path = path.string();
+        throw db_error(error_code::io_error, "failed writing sort spill file", std::move(ctx));
+    }
+}
+
+bool read_exact(std::istream& in, void* data, std::size_t size, const std::filesystem::path& path, bool allow_eof_start)
+{
+    if (size == 0)
+        return true;
+    in.read(static_cast<char*>(data), static_cast<std::streamsize>(size));
+    if (in.gcount() == 0 && in.eof() && allow_eof_start)
+        return false;
+    if (!in || static_cast<std::size_t>(in.gcount()) != size)
+    {
+        error_context ctx;
+        ctx.operation = "sort.spill.read";
+        ctx.path = path.string();
+        throw db_error(error_code::io_error, "failed reading sort spill file", std::move(ctx));
+    }
+    return true;
+}
+
+void serialize_value(std::ostream& out, const value& v, const std::filesystem::path& path)
+{
+    const auto tag = static_cast<std::uint8_t>(v.index());
+    write_exact(out, &tag, 1, path);
+    switch (tag)
+    {
+        case 0:
+            break;
+        case 1:
+        {
+            const std::int32_t x = std::get<std::int32_t>(v);
+            write_exact(out, &x, sizeof(x), path);
+            break;
+        }
+        case 2:
+        {
+            const double x = std::get<double>(v);
+            write_exact(out, &x, sizeof(x), path);
+            break;
+        }
+        case 3:
+        {
+            const std::string& s = std::get<std::string>(v);
+            const auto len = static_cast<std::uint32_t>(s.size());
+            write_exact(out, &len, sizeof(len), path);
+            write_exact(out, s.data(), len, path);
+            break;
+        }
+        case 4:
+        {
+            const std::int32_t x = std::get<date_value>(v).encoded;
+            write_exact(out, &x, sizeof(x), path);
+            break;
+        }
+        default:
+            throw db_error(error_code::internal_error, "invalid value tag during spill");
+    }
+}
+
+bool deserialize_value(std::istream& in, value& out_val, const std::filesystem::path& path, bool allow_eof_start)
+{
+    std::uint8_t tag = 0;
+    if (!read_exact(in, &tag, 1, path, allow_eof_start))
+        return false;
+    switch (tag)
+    {
+        case 0:
+            out_val = std::monostate{};
+            return true;
+        case 1:
+        {
+            std::int32_t x = 0;
+            read_exact(in, &x, sizeof(x), path, false);
+            out_val = x;
+            return true;
+        }
+        case 2:
+        {
+            double x = 0.0;
+            read_exact(in, &x, sizeof(x), path, false);
+            out_val = x;
+            return true;
+        }
+        case 3:
+        {
+            std::uint32_t len = 0;
+            read_exact(in, &len, sizeof(len), path, false);
+            std::string s(len, '\0');
+            if (len > 0)
+                read_exact(in, s.data(), len, path, false);
+            out_val = std::move(s);
+            return true;
+        }
+        case 4:
+        {
+            std::int32_t x = 0;
+            read_exact(in, &x, sizeof(x), path, false);
+            out_val = date_value{x};
+            return true;
+        }
+        default:
+            throw db_error(error_code::invalid_format, "corrupt value tag in sort spill file");
+    }
+}
+
+std::filesystem::path make_temp_run_path(const std::filesystem::path& dir)
+{
+    static std::atomic<std::uint64_t> counter{0};
+    std::filesystem::path base = dir.empty() ? std::filesystem::temp_directory_path() : dir;
+    std::filesystem::create_directories(base);
+    const std::uint64_t seq = ++counter;
+    return base / ("idbs_sort_run_" + std::to_string(seq) + ".tmp");
+}
+
+// ---------- Shared execution environment ----------
+
+struct exec_env
+{
+    const physical_plan& plan;
+    database_manager& catalog;
+    std::size_t memory_limit_bytes;
+    std::filesystem::path temp_directory;
+};
+
+using exec_env_ptr = std::shared_ptr<const exec_env>;
+
+std::unique_ptr<executor> build_query_executor(
+    const exec_env_ptr& env,
+    query_id qid,
+    std::vector<value> parameters);
+
+// ---------- Demand-driven expression & subquery evaluator ----------
+
+class graph_evaluator
+{
+private:
+    struct in_cache_entry
+    {
+        bool is_empty = true;
+        bool has_null = false;
+        std::unordered_set<value, canonical_value_hash, canonical_value_equal> values;
+    };
+
+    exec_env_ptr env_;
+    const query_graph& graph_;
+    std::vector<value> parameters_;
+    std::unordered_map<std::size_t, value> scalar_cache_;
+    std::unordered_map<std::size_t, in_cache_entry> in_cache_;
+
+public:
+    graph_evaluator(exec_env_ptr env, query_id qid, std::vector<value> parameters)
+        : env_(std::move(env)),
+          graph_(env_->plan.graph.queries[qid.value]),
+          parameters_(std::move(parameters))
+    {
+    }
+
+    void clear_caches() noexcept
+    {
+        scalar_cache_.clear();
+        in_cache_.clear();
+    }
+
+    value eval_scalar(node_id id, const std::unordered_map<std::size_t, const row*>& bindings)
+    {
+        const graph_node& node = graph_.at(id);
+        switch (node.kind())
+        {
+            case node_kind::literal:
+                return node.get<literal_node>().item;
+            case node_kind::column:
+            {
+                const auto& col = node.get<column_node>();
+                auto it = bindings.find(col.input.value);
+                if (it == bindings.end() || !it->second)
+                    throw db_error(error_code::internal_error, "missing row binding for column_node");
+                const row& r = *it->second;
+                if (col.ordinal >= r.size())
+                    throw db_error(error_code::internal_error, "column_node ordinal out of range");
+                return r[col.ordinal];
+            }
+            case node_kind::parameter:
+            {
+                const auto& param = node.get<parameter_node>();
+                if (param.ordinal >= parameters_.size())
+                    throw db_error(error_code::internal_error, "parameter_node ordinal out of range");
+                return parameters_[param.ordinal];
+            }
+            case node_kind::scalar_subquery:
+            {
+                const auto& sq = node.get<scalar_subquery_node>();
+                const bool uncorrelated = sq.call.arguments.empty();
+                if (uncorrelated)
+                {
+                    auto cached = scalar_cache_.find(id.value);
+                    if (cached != scalar_cache_.end())
+                        return cached->second;
+                }
+
+                std::vector<value> args;
+                args.reserve(sq.call.arguments.size());
+                for (node_id arg_id : sq.call.arguments)
+                    args.push_back(eval_scalar(arg_id, bindings));
+
+                std::unique_ptr<executor> sub = build_query_executor(env_, sq.call.query, std::move(args));
+                const data_type expected_type = node.output->get<scalar_output>().type;
+                sub->open();
+                std::optional<row> first = sub->next();
+                value result = std::monostate{};
+                if (first)
+                {
+                    if (first->size() != 1)
+                    {
+                        sub->close();
+                        throw db_error(error_code::internal_error, "scalar subquery returned non-scalar row");
+                    }
+                    result = std::move((*first)[0]);
+                    check_value_matches_type(result, expected_type);
+                    if (sub->next())
+                    {
+                        sub->close();
+                        throw db_error(error_code::invalid_argument, "scalar subquery returned more than one row");
+                    }
+                }
+                sub->close();
+
+                if (uncorrelated)
+                    scalar_cache_.emplace(id.value, result);
+                return result;
+            }
+            default:
+                throw db_error(error_code::internal_error, "node is not a scalar expression");
+        }
+    }
+
+    truth_value eval_truth(node_id id, const std::unordered_map<std::size_t, const row*>& bindings)
+    {
+        const graph_node& node = graph_.at(id);
+        switch (node.kind())
+        {
+            case node_kind::truth_literal:
+                return node.get<truth_literal_node>().item;
+            case node_kind::comparison:
+            {
+                const auto& cmp = node.get<comparison_node>();
+                const value lhs = eval_scalar(cmp.left, bindings);
+                const value rhs = eval_scalar(cmp.right, bindings);
+                return compare_sql_values(lhs, rhs, cmp.operation);
+            }
+            case node_kind::null_check:
+            {
+                const auto& nc = node.get<null_check_node>();
+                const bool is_null = std::holds_alternative<std::monostate>(eval_scalar(nc.input, bindings));
+                return (is_null != nc.negated) ? truth_value::true_value : truth_value::false_value;
+            }
+            case node_kind::like:
+            {
+                const auto& lk = node.get<like_node>();
+                const value val = eval_scalar(lk.input, bindings);
+                if (std::holds_alternative<std::monostate>(val))
+                    return truth_value::unknown;
+                const auto* text = std::get_if<std::string>(&val);
+                if (!text)
+                    throw db_error(error_code::type_mismatch, "LIKE requires VARCHAR input");
+                return sql_like_match(*text, lk.pattern) ? truth_value::true_value : truth_value::false_value;
+            }
+            case node_kind::in_values:
+            {
+                const auto& iv = node.get<in_values_node>();
+                const value lhs = eval_scalar(iv.input, bindings);
+                truth_value res = truth_value::false_value;
+                for (const value& candidate : iv.values)
+                {
+                    const truth_value m = compare_sql_values(lhs, candidate, comparison_operator::equal);
+                    if (m == truth_value::true_value)
+                        return truth_value::true_value;
+                    if (m == truth_value::unknown)
+                        res = truth_value::unknown;
+                }
+                return res;
+            }
+            case node_kind::in_subquery:
+            {
+                const auto& in_sq = node.get<in_subquery_node>();
+                const value lhs = eval_scalar(in_sq.input, bindings);
+                const data_type expected_type = graph_.at(in_sq.input).output->get<scalar_output>().type;
+                const bool uncorrelated = in_sq.call.arguments.empty();
+
+                if (uncorrelated)
+                {
+                    auto cached = in_cache_.find(id.value);
+                    if (cached == in_cache_.end())
+                    {
+                        in_cache_entry entry;
+                        const std::size_t budget = std::max<std::size_t>(env_->memory_limit_bytes / 2, 64 * 1024);
+                        std::size_t used = 0;
+                        bool fit_in_cache = true;
+
+                        std::unique_ptr<executor> sub = build_query_executor(env_, in_sq.call.query, {});
+                        sub->open();
+                        while (std::optional<row> r = sub->next())
+                        {
+                            if (r->size() != 1)
+                            {
+                                sub->close();
+                                throw db_error(error_code::internal_error, "IN subquery returned non-scalar row");
+                            }
+                            const value& v = (*r)[0];
+                            check_value_matches_type(v, expected_type);
+                            entry.is_empty = false;
+                            if (std::holds_alternative<std::monostate>(v))
+                            {
+                                entry.has_null = true;
+                            }
+                            else if (fit_in_cache)
+                            {
+                                if (entry.values.find(v) == entry.values.end())
+                                {
+                                    used += estimate_value_bytes(v) + 32;
+                                    if (used > budget)
+                                    {
+                                        fit_in_cache = false;
+                                        entry.values.clear();
+                                        break;
+                                    }
+                                    entry.values.insert(v);
+                                }
+                            }
+                        }
+                        sub->close();
+
+                        if (fit_in_cache)
+                            cached = in_cache_.emplace(id.value, std::move(entry)).first;
+                    }
+
+                    if (cached != in_cache_.end())
+                    {
+                        const in_cache_entry& entry = cached->second;
+                        if (entry.is_empty)
+                            return truth_value::false_value;
+                        if (std::holds_alternative<std::monostate>(lhs))
+                            return truth_value::unknown;
+                        if (entry.values.find(lhs) != entry.values.end())
+                            return truth_value::true_value;
+                        return entry.has_null ? truth_value::unknown : truth_value::false_value;
+                    }
+                }
+
+                // Streaming fallback (correlated or too large to cache).
+                std::vector<value> args;
+                args.reserve(in_sq.call.arguments.size());
+                for (node_id arg_id : in_sq.call.arguments)
+                    args.push_back(eval_scalar(arg_id, bindings));
+
+                std::unique_ptr<executor> sub = build_query_executor(env_, in_sq.call.query, std::move(args));
+                sub->open();
+                truth_value res = truth_value::false_value;
+                while (std::optional<row> r = sub->next())
+                {
+                    if (r->size() != 1)
+                    {
+                        sub->close();
+                        throw db_error(error_code::internal_error, "IN subquery returned non-scalar row");
+                    }
+                    check_value_matches_type((*r)[0], expected_type);
+                    const truth_value m = compare_sql_values(lhs, (*r)[0], comparison_operator::equal);
+                    if (m == truth_value::true_value)
+                    {
+                        sub->close();
+                        return truth_value::true_value;
+                    }
+                    if (m == truth_value::unknown)
+                        res = truth_value::unknown;
+                }
+                sub->close();
+                return res;
+            }
+            case node_kind::logical_and:
+            {
+                const auto& conj = node.get<and_node>();
+                truth_value res = truth_value::true_value;
+                for (node_id term : conj.terms)
+                {
+                    const truth_value t = eval_truth(term, bindings);
+                    if (t == truth_value::false_value)
+                        return truth_value::false_value;
+                    if (t == truth_value::unknown)
+                        res = truth_value::unknown;
+                }
+                return res;
+            }
+            default:
+                throw db_error(error_code::internal_error, "node is not a predicate expression");
+        }
+    }
+};
+
+} // namespace
+
+} // namespace db
