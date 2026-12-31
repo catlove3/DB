@@ -624,6 +624,357 @@ public:
     }
 };
 
+// ---------- Index range evaluation ----------
+
+std::optional<index_range> evaluate_index_access_with_eval(
+    const index_access& access,
+    const std::function<value(node_id)>& eval_operand)
+{
+    const std::size_t key_width = access.index.columns.size();
+    if (key_width == 0)
+        throw db_error(error_code::internal_error, "empty index access columns");
+
+    struct pos_bounds
+    {
+        std::optional<value> eq;
+        std::optional<index_bound> lower;
+        std::optional<index_bound> upper;
+    };
+    std::vector<pos_bounds> bounds(key_width);
+
+    for (const index_condition& cond : access.conditions)
+    {
+        if (cond.key_position >= key_width)
+            throw db_error(error_code::internal_error, "index condition key_position out of range");
+        value operand = eval_operand(cond.operand);
+        if (std::holds_alternative<std::monostate>(operand))
+            return std::nullopt; // Comparison with NULL is unknown -> no matching rows.
+
+        pos_bounds& pb = bounds[cond.key_position];
+        auto tighten_lower = [&](const value& v, bool inc)
+        {
+            if (!pb.lower)
+            {
+                pb.lower = index_bound{v, inc};
+                return;
+            }
+            const int cmp = compare_non_null_values(v, pb.lower->key);
+            if (cmp > 0 || (cmp == 0 && !inc && pb.lower->inclusive))
+                pb.lower = index_bound{v, inc};
+        };
+        auto tighten_upper = [&](const value& v, bool inc)
+        {
+            if (!pb.upper)
+            {
+                pb.upper = index_bound{v, inc};
+                return;
+            }
+            const int cmp = compare_non_null_values(v, pb.upper->key);
+            if (cmp < 0 || (cmp == 0 && !inc && pb.upper->inclusive))
+                pb.upper = index_bound{v, inc};
+        };
+
+        switch (cond.operation)
+        {
+            case comparison_operator::equal:
+                if (pb.eq && compare_non_null_values(*pb.eq, operand) != 0)
+                    return std::nullopt;
+                pb.eq = operand;
+                tighten_lower(operand, true);
+                tighten_upper(operand, true);
+                break;
+            case comparison_operator::greater:
+                tighten_lower(operand, false);
+                break;
+            case comparison_operator::greater_equal:
+                tighten_lower(operand, true);
+                break;
+            case comparison_operator::less:
+                tighten_upper(operand, false);
+                break;
+            case comparison_operator::less_equal:
+                tighten_upper(operand, true);
+                break;
+            case comparison_operator::not_equal:
+                break;
+        }
+    }
+
+    for (pos_bounds& pb : bounds)
+    {
+        if (pb.lower && pb.upper)
+        {
+            const int cmp = compare_non_null_values(pb.lower->key, pb.upper->key);
+            if (cmp > 0)
+                return std::nullopt;
+            if (cmp == 0)
+            {
+                if (!pb.lower->inclusive || !pb.upper->inclusive)
+                    return std::nullopt;
+                pb.eq = pb.lower->key;
+            }
+            else if (!pb.lower->inclusive && !pb.upper->inclusive)
+            {
+                if (const auto* lo = std::get_if<std::int32_t>(&pb.lower->key))
+                {
+                    const auto hi = std::get<std::int32_t>(pb.upper->key);
+                    if (static_cast<std::int64_t>(*lo) + 1 == static_cast<std::int64_t>(hi))
+                        return std::nullopt;
+                }
+            }
+        }
+    }
+
+    index_range result;
+    for (std::size_t p = 0; p < key_width; ++p)
+    {
+        if (bounds[p].eq)
+        {
+            result.equality_prefix.push_back(*bounds[p].eq);
+        }
+        else
+        {
+            result.lower = bounds[p].lower;
+            result.upper = bounds[p].upper;
+            break;
+        }
+    }
+    return result;
+}
+
+// ---------- Relation executors ----------
+
+class graph_index_scan_executor final : public executor
+{
+private:
+    exec_env_ptr env_;
+    const scan_node& scan_;
+    index_access access_;
+    result_schema columns_;
+    graph_evaluator eval_;
+    std::optional<table_lease> lease_;
+    std::optional<index_cursor> cursor_;
+    bool empty_ = false;
+
+    void do_open() override
+    {
+        empty_ = false;
+        const std::unordered_map<std::size_t, const row*> no_bindings;
+        std::optional<index_range> range = evaluate_index_access_with_eval(
+            access_, [&](node_id op_id) { return eval_.eval_scalar(op_id, no_bindings); });
+        if (!range)
+        {
+            empty_ = true;
+            return;
+        }
+        lease_.emplace(env_->catalog.open_table(scan_.table.schema.id));
+        cursor_.emplace(lease_->index(access_.index.id).scan(*range));
+    }
+
+    std::optional<row> do_next() override
+    {
+        if (empty_ || !cursor_)
+            return std::nullopt;
+        std::optional<index_item> item = cursor_->next();
+        if (!item)
+            return std::nullopt;
+        return lease_->codec().decode(lease_->records().get(item->id));
+    }
+
+    void do_close() noexcept override
+    {
+        eval_.clear_caches();
+        cursor_.reset();
+        lease_.reset();
+    }
+
+public:
+    graph_index_scan_executor(exec_env_ptr env, query_id qid, const scan_node& scan,
+                              index_access access, std::vector<value> parameters)
+        : env_(std::move(env)),
+          scan_(scan),
+          access_(std::move(access)),
+          columns_(scan.output->get<rows_output>().columns),
+          eval_(env_, qid, std::move(parameters))
+    {
+    }
+
+    ~graph_index_scan_executor() noexcept override { close(); }
+    const result_schema& schema() const noexcept override { return columns_; }
+};
+
+class graph_filter_executor final : public executor
+{
+private:
+    std::unique_ptr<executor> child_;
+    node_id input_id_;
+    node_id condition_id_;
+    result_schema columns_;
+    graph_evaluator eval_;
+    std::unordered_map<std::size_t, const row*> bindings_;
+
+    void do_open() override
+    {
+        child_->open();
+    }
+
+    std::optional<row> do_next() override
+    {
+        while (std::optional<row> r = child_->next())
+        {
+            bindings_[input_id_.value] = &*r;
+            const truth_value verdict = eval_.eval_truth(condition_id_, bindings_);
+            bindings_.clear();
+            if (verdict == truth_value::true_value)
+                return r;
+        }
+        return std::nullopt;
+    }
+
+    void do_close() noexcept override
+    {
+        bindings_.clear();
+        eval_.clear_caches();
+        if (child_)
+            child_->close();
+    }
+
+public:
+    graph_filter_executor(exec_env_ptr env, query_id qid, std::unique_ptr<executor> child,
+                          node_id input_id, node_id condition_id, result_schema columns,
+                          std::vector<value> parameters)
+        : child_(std::move(child)),
+          input_id_(input_id),
+          condition_id_(condition_id),
+          columns_(std::move(columns)),
+          eval_(std::move(env), qid, std::move(parameters))
+    {
+    }
+
+    ~graph_filter_executor() noexcept override { close(); }
+    const result_schema& schema() const noexcept override { return columns_; }
+};
+
+class graph_project_executor final : public executor
+{
+private:
+    std::unique_ptr<executor> child_;
+    node_id input_id_;
+    std::vector<node_id> exprs_;
+    result_schema columns_;
+    graph_evaluator eval_;
+    std::unordered_map<std::size_t, const row*> bindings_;
+
+    void do_open() override
+    {
+        child_->open();
+    }
+
+    std::optional<row> do_next() override
+    {
+        std::optional<row> input = child_->next();
+        if (!input)
+            return std::nullopt;
+        bindings_[input_id_.value] = &*input;
+        row out;
+        out.reserve(exprs_.size());
+        for (node_id expr : exprs_)
+            out.push_back(eval_.eval_scalar(expr, bindings_));
+        bindings_.clear();
+        return out;
+    }
+
+    void do_close() noexcept override
+    {
+        bindings_.clear();
+        eval_.clear_caches();
+        if (child_)
+            child_->close();
+    }
+
+public:
+    graph_project_executor(exec_env_ptr env, query_id qid, std::unique_ptr<executor> child,
+                           node_id input_id, std::vector<node_id> exprs, result_schema columns,
+                           std::vector<value> parameters)
+        : child_(std::move(child)),
+          input_id_(input_id),
+          exprs_(std::move(exprs)),
+          columns_(std::move(columns)),
+          eval_(std::move(env), qid, std::move(parameters))
+    {
+    }
+
+    ~graph_project_executor() noexcept override { close(); }
+    const result_schema& schema() const noexcept override { return columns_; }
+};
+
+class graph_nlj_executor final : public executor
+{
+private:
+    std::unique_ptr<executor> left_;
+    std::function<std::unique_ptr<executor>()> make_right_;
+    result_schema columns_;
+    std::optional<row> current_left_;
+    std::unique_ptr<executor> right_;
+
+    void do_open() override
+    {
+        left_->open();
+    }
+
+    std::optional<row> do_next() override
+    {
+        while (true)
+        {
+            if (right_)
+            {
+                if (std::optional<row> r = right_->next())
+                {
+                    row combined;
+                    combined.reserve(current_left_->size() + r->size());
+                    combined.insert(combined.end(), current_left_->begin(), current_left_->end());
+                    combined.insert(combined.end(), std::make_move_iterator(r->begin()),
+                                    std::make_move_iterator(r->end()));
+                    return combined;
+                }
+                right_->close();
+                right_.reset();
+            }
+
+            current_left_ = left_->next();
+            if (!current_left_)
+                return std::nullopt;
+            right_ = make_right_();
+            right_->open();
+        }
+    }
+
+    void do_close() noexcept override
+    {
+        if (right_)
+        {
+            right_->close();
+            right_.reset();
+        }
+        current_left_.reset();
+        if (left_)
+            left_->close();
+    }
+
+public:
+    graph_nlj_executor(std::unique_ptr<executor> left,
+                       std::function<std::unique_ptr<executor>()> make_right,
+                       result_schema columns)
+        : left_(std::move(left)),
+          make_right_(std::move(make_right)),
+          columns_(std::move(columns))
+    {
+    }
+
+    ~graph_nlj_executor() noexcept override { close(); }
+    const result_schema& schema() const noexcept override { return columns_; }
+};
+
 } // namespace
 
 } // namespace db
