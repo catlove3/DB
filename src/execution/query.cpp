@@ -975,6 +975,460 @@ public:
     const result_schema& schema() const noexcept override { return columns_; }
 };
 
+class graph_bnlj_executor final : public executor
+{
+private:
+    std::unique_ptr<executor> left_;
+    std::function<std::unique_ptr<executor>()> make_right_;
+    result_schema columns_;
+    std::size_t block_budget_bytes_;
+
+    std::vector<row> block_;
+    bool left_exhausted_ = false;
+    std::unique_ptr<executor> right_;
+    std::optional<row> current_right_;
+    std::size_t block_idx_ = 0;
+
+    bool load_next_block()
+    {
+        block_.clear();
+        if (left_exhausted_)
+            return false;
+        std::size_t used = 0;
+        while (true)
+        {
+            std::optional<row> r = left_->next();
+            if (!r)
+            {
+                left_exhausted_ = true;
+                break;
+            }
+            used += estimate_row_bytes(*r);
+            block_.push_back(std::move(*r));
+            if (used >= block_budget_bytes_)
+                break;
+        }
+        return !block_.empty();
+    }
+
+    void do_open() override
+    {
+        left_->open();
+    }
+
+    std::optional<row> do_next() override
+    {
+        while (true)
+        {
+            if (current_right_)
+            {
+                if (block_idx_ < block_.size())
+                {
+                    const row& l = block_[block_idx_++];
+                    row combined;
+                    combined.reserve(l.size() + current_right_->size());
+                    combined.insert(combined.end(), l.begin(), l.end());
+                    combined.insert(combined.end(), current_right_->begin(), current_right_->end());
+                    return combined;
+                }
+                current_right_.reset();
+                block_idx_ = 0;
+            }
+
+            if (right_)
+            {
+                current_right_ = right_->next();
+                if (current_right_)
+                {
+                    block_idx_ = 0;
+                    continue;
+                }
+                right_->close();
+                right_.reset();
+            }
+
+            if (!load_next_block())
+                return std::nullopt;
+            right_ = make_right_();
+            right_->open();
+        }
+    }
+
+    void do_close() noexcept override
+    {
+        if (right_)
+        {
+            right_->close();
+            right_.reset();
+        }
+        current_right_.reset();
+        block_.clear();
+        if (left_)
+            left_->close();
+    }
+
+public:
+    graph_bnlj_executor(std::unique_ptr<executor> left,
+                        std::function<std::unique_ptr<executor>()> make_right,
+                        result_schema columns,
+                        std::size_t block_budget_bytes)
+        : left_(std::move(left)),
+          make_right_(std::move(make_right)),
+          columns_(std::move(columns)),
+          block_budget_bytes_(std::max<std::size_t>(block_budget_bytes, 4096))
+    {
+    }
+
+    ~graph_bnlj_executor() noexcept override { close(); }
+    const result_schema& schema() const noexcept override { return columns_; }
+};
+
+class graph_inlj_executor final : public executor
+{
+private:
+    exec_env_ptr env_;
+    std::unique_ptr<executor> left_;
+    node_id left_id_;
+    node_id inner_scan_id_;
+    std::optional<node_id> inner_filter_cond_id_;
+    const scan_node& inner_scan_;
+    index_access inner_access_;
+    result_schema columns_;
+    graph_evaluator eval_;
+    std::unordered_map<std::size_t, const row*> bindings_;
+
+    std::optional<table_lease> inner_lease_;
+    std::optional<index_cursor> inner_cursor_;
+    std::optional<row> current_left_;
+
+    void do_open() override
+    {
+        left_->open();
+        inner_lease_.emplace(env_->catalog.open_table(inner_scan_.table.schema.id));
+    }
+
+    std::optional<row> do_next() override
+    {
+        while (true)
+        {
+            while (inner_cursor_)
+            {
+                std::optional<index_item> item = inner_cursor_->next();
+                if (!item)
+                {
+                    inner_cursor_.reset();
+                    break;
+                }
+                row inner_row = inner_lease_->codec().decode(inner_lease_->records().get(item->id));
+                if (inner_filter_cond_id_)
+                {
+                    bindings_.clear();
+                    bindings_[inner_scan_id_.value] = &inner_row;
+                    const truth_value verdict = eval_.eval_truth(*inner_filter_cond_id_, bindings_);
+                    bindings_.clear();
+                    if (verdict != truth_value::true_value)
+                        continue;
+                }
+                row combined;
+                combined.reserve(current_left_->size() + inner_row.size());
+                combined.insert(combined.end(), current_left_->begin(), current_left_->end());
+                combined.insert(combined.end(), std::make_move_iterator(inner_row.begin()),
+                                std::make_move_iterator(inner_row.end()));
+                return combined;
+            }
+
+            current_left_ = left_->next();
+            if (!current_left_)
+                return std::nullopt;
+
+            bindings_.clear();
+            bindings_[left_id_.value] = &*current_left_;
+            std::optional<index_range> range = evaluate_index_access_with_eval(
+                inner_access_, [&](node_id op_id) { return eval_.eval_scalar(op_id, bindings_); });
+            bindings_.clear();
+            if (range)
+                inner_cursor_.emplace(inner_lease_->index(inner_access_.index.id).scan(*range));
+        }
+    }
+
+    void do_close() noexcept override
+    {
+        bindings_.clear();
+        eval_.clear_caches();
+        inner_cursor_.reset();
+        inner_lease_.reset();
+        current_left_.reset();
+        if (left_)
+            left_->close();
+    }
+
+public:
+    graph_inlj_executor(exec_env_ptr env, query_id qid,
+                        std::unique_ptr<executor> left, node_id left_id,
+                        node_id inner_scan_id, std::optional<node_id> inner_filter_cond_id,
+                        const scan_node& inner_scan, index_access inner_access,
+                        result_schema columns, std::vector<value> parameters)
+        : env_(std::move(env)),
+          left_(std::move(left)),
+          left_id_(left_id),
+          inner_scan_id_(inner_scan_id),
+          inner_filter_cond_id_(inner_filter_cond_id),
+          inner_scan_(inner_scan),
+          inner_access_(std::move(inner_access)),
+          columns_(std::move(columns)),
+          eval_(env_, qid, std::move(parameters))
+    {
+    }
+
+    ~graph_inlj_executor() noexcept override { close(); }
+    const result_schema& schema() const noexcept override { return columns_; }
+};
+
+class graph_aggregate_executor final : public executor
+{
+private:
+    struct accum_state
+    {
+        aggregate_function fn = aggregate_function::count;
+        data_type arg_type = data_type::INT;
+        std::uint64_t count = 0;
+        std::int64_t int_sum = 0;
+        double float_sum = 0.0;
+        std::optional<value> extremum;
+
+        void add(const value& v, bool is_star)
+        {
+            if (is_star)
+            {
+                ++count;
+                return;
+            }
+            if (std::holds_alternative<std::monostate>(v))
+                return;
+            ++count;
+            switch (fn)
+            {
+                case aggregate_function::count:
+                    break;
+                case aggregate_function::sum:
+                    if (arg_type == data_type::INT)
+                        int_sum += std::get<std::int32_t>(v);
+                    else
+                        float_sum += std::get<double>(v);
+                    break;
+                case aggregate_function::average:
+                    if (arg_type == data_type::INT)
+                        float_sum += static_cast<double>(std::get<std::int32_t>(v));
+                    else
+                        float_sum += std::get<double>(v);
+                    break;
+                case aggregate_function::minimum:
+                    if (!extremum || compare_non_null_values(v, *extremum) < 0)
+                        extremum = v;
+                    break;
+                case aggregate_function::maximum:
+                    if (!extremum || compare_non_null_values(v, *extremum) > 0)
+                        extremum = v;
+                    break;
+            }
+        }
+
+        value finish() const
+        {
+            switch (fn)
+            {
+                case aggregate_function::count:
+                    if (count > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()))
+                        throw db_error(error_code::value_out_of_range, "COUNT result exceeds INT range");
+                    return static_cast<std::int32_t>(count);
+                case aggregate_function::sum:
+                    if (count == 0)
+                        return std::monostate{};
+                    if (arg_type == data_type::INT)
+                    {
+                        if (int_sum < std::numeric_limits<std::int32_t>::min() ||
+                            int_sum > std::numeric_limits<std::int32_t>::max())
+                            throw db_error(error_code::value_out_of_range, "SUM result exceeds INT range");
+                        return static_cast<std::int32_t>(int_sum);
+                    }
+                    if (!std::isfinite(float_sum))
+                        throw db_error(error_code::value_out_of_range, "SUM result is not finite");
+                    return float_sum;
+                case aggregate_function::average:
+                {
+                    if (count == 0)
+                        return std::monostate{};
+                    double avg = float_sum / static_cast<double>(count);
+                    if (!std::isfinite(avg))
+                        throw db_error(error_code::value_out_of_range, "AVG result is not finite");
+                    return avg;
+                }
+                case aggregate_function::minimum:
+                case aggregate_function::maximum:
+                    return extremum.value_or(value{std::monostate{}});
+            }
+            throw db_error(error_code::internal_error, "unknown aggregate function");
+        }
+    };
+
+    struct group_bucket
+    {
+        value key;
+        std::vector<accum_state> aggs;
+        std::vector<value> deps;
+        bool has_deps = false;
+    };
+
+    std::unique_ptr<executor> child_;
+    const aggregate_node& node_;
+    result_schema columns_;
+    graph_evaluator eval_;
+    std::vector<data_type> arg_types_;
+    std::vector<row> results_;
+    std::size_t pos_ = 0;
+
+    std::vector<accum_state> make_accumulators() const
+    {
+        std::vector<accum_state> states;
+        states.reserve(node_.aggregates.size());
+        for (std::size_t i = 0; i < node_.aggregates.size(); ++i)
+        {
+            accum_state s;
+            s.fn = node_.aggregates[i].function;
+            s.arg_type = arg_types_[i];
+            states.push_back(std::move(s));
+        }
+        return states;
+    }
+
+    void do_open() override
+    {
+        results_.clear();
+        pos_ = 0;
+        child_->open();
+
+        std::unordered_map<std::size_t, const row*> bindings;
+        if (!node_.group_key.has_value())
+        {
+            group_bucket bucket;
+            bucket.aggs = make_accumulators();
+            bucket.deps.assign(node_.dependent_columns.size(), std::monostate{});
+            while (std::optional<row> r = child_->next())
+            {
+                bindings[node_.input.value] = &*r;
+                for (std::size_t i = 0; i < node_.aggregates.size(); ++i)
+                {
+                    if (node_.aggregates[i].argument)
+                        bucket.aggs[i].add(eval_.eval_scalar(*node_.aggregates[i].argument, bindings), false);
+                    else
+                        bucket.aggs[i].add(std::monostate{}, true);
+                }
+                if (!bucket.has_deps && !node_.dependent_columns.empty())
+                {
+                    for (std::size_t d = 0; d < node_.dependent_columns.size(); ++d)
+                        bucket.deps[d] = eval_.eval_scalar(node_.dependent_columns[d], bindings);
+                    bucket.has_deps = true;
+                }
+                bindings.clear();
+            }
+            child_->close();
+
+            row out;
+            out.reserve(bucket.aggs.size() + bucket.deps.size());
+            for (const auto& a : bucket.aggs)
+                out.push_back(a.finish());
+            for (auto& d : bucket.deps)
+                out.push_back(std::move(d));
+            results_.push_back(std::move(out));
+            return;
+        }
+
+        // Grouped aggregation.
+        std::unordered_map<value, std::size_t, canonical_value_hash, canonical_value_equal> group_map;
+        std::vector<group_bucket> buckets;
+        while (std::optional<row> r = child_->next())
+        {
+            bindings[node_.input.value] = &*r;
+            value key = eval_.eval_scalar(*node_.group_key, bindings);
+            auto it = group_map.find(key);
+            if (it == group_map.end())
+            {
+                std::size_t idx = buckets.size();
+                group_bucket b;
+                b.key = key;
+                b.aggs = make_accumulators();
+                b.deps.reserve(node_.dependent_columns.size());
+                for (node_id dep_id : node_.dependent_columns)
+                    b.deps.push_back(eval_.eval_scalar(dep_id, bindings));
+                b.has_deps = true;
+                buckets.push_back(std::move(b));
+                it = group_map.emplace(std::move(key), idx).first;
+            }
+            group_bucket& b = buckets[it->second];
+            for (std::size_t i = 0; i < node_.aggregates.size(); ++i)
+            {
+                if (node_.aggregates[i].argument)
+                    b.aggs[i].add(eval_.eval_scalar(*node_.aggregates[i].argument, bindings), false);
+                else
+                    b.aggs[i].add(std::monostate{}, true);
+            }
+            bindings.clear();
+        }
+        child_->close();
+
+        results_.reserve(buckets.size());
+        for (group_bucket& b : buckets)
+        {
+            row out;
+            out.reserve(1 + b.aggs.size() + b.deps.size());
+            out.push_back(std::move(b.key));
+            for (const auto& a : b.aggs)
+                out.push_back(a.finish());
+            for (auto& d : b.deps)
+                out.push_back(std::move(d));
+            results_.push_back(std::move(out));
+        }
+    }
+
+    std::optional<row> do_next() override
+    {
+        if (pos_ >= results_.size())
+            return std::nullopt;
+        return std::move(results_[pos_++]);
+    }
+
+    void do_close() noexcept override
+    {
+        eval_.clear_caches();
+        results_.clear();
+        pos_ = 0;
+        if (child_)
+            child_->close();
+    }
+
+public:
+    graph_aggregate_executor(exec_env_ptr env, query_id qid, std::unique_ptr<executor> child,
+                             const aggregate_node& node, std::vector<value> parameters)
+        : child_(std::move(child)),
+          node_(node),
+          columns_(node.output->get<rows_output>().columns),
+          eval_(env, qid, std::move(parameters))
+    {
+        arg_types_.reserve(node_.aggregates.size());
+        const query_graph& g = env->plan.graph.queries[qid.value];
+        for (const auto& term : node_.aggregates)
+        {
+            if (term.argument)
+                arg_types_.push_back(g.at(*term.argument).output->get<scalar_output>().type);
+            else
+                arg_types_.push_back(data_type::INT);
+        }
+    }
+
+    ~graph_aggregate_executor() noexcept override { close(); }
+    const result_schema& schema() const noexcept override { return columns_; }
+};
+
 } // namespace
 
 } // namespace db
